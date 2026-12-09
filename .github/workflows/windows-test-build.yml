@@ -1,0 +1,38 @@
+name: Windows test build
+
+# A portable Windows x64 build of a feature branch, to download and try before merging:
+# the run's "ytm-rs-windows-x64" artifact holds ytm-rs.exe with the portable marker.
+# Nothing is published; the release workflow is untouched.
+on:
+  push:
+    branches: ["feat/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x64-test
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Gather portable files
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\release\ytm-rs.exe, installer\portable.txt, README.md, LICENSE out
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ytm-rs-windows-x64
+          path: out/
+          if-no-files-found: error
