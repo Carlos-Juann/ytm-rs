@@ -1848,6 +1848,83 @@ fn tempo_button(app: &mut App, ui: &mut Ui, r: Rect, size: f32, rest: f32, accen
     });
 }
 
+/// Bass, mids and treble: a button beside the volume, lit while any is turned up or down,
+/// with a card of each band's level and frequency.
+fn tone_button(app: &mut App, ui: &mut Ui, r: Rect, size: f32, rest: f32, accent: Color32, dot_floor: f32) {
+    use crate::audio::tone::{Band, MAX_DB, Settings};
+    let changed = !app.tone.is_flat();
+    let name = crate::tr!("player-tone");
+    let resp = named(ui.interact(r, ui.scope_id().with("tone"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    if h > 0.0 {
+        ui.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
+    }
+    widgets::focus_ring(ui, &resp, r, r.height() / 2.0);
+    let color = theme::with_alpha(if changed { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) }, rest);
+    super::vector::lucide(ui, super::vector::SLIDERS_VERTICAL, r.center(), size, color);
+    if changed {
+        ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
+    }
+    let popup = widgets::menu_popup(&resp).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
+    popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        widgets::menu_body(ui, 248.0);
+        ui.add_space(6.0);
+        let before = app.tone;
+        for (i, band) in Band::ALL.into_iter().enumerate() {
+            let label = match band {
+                Band::Bass => crate::tr!("player-tone-bass"),
+                Band::Mid => crate::tr!("player-tone-mid"),
+                Band::Treble => crate::tr!("player-tone-treble"),
+            };
+            let g = app.tone.gains[i];
+            let shown = if g == 0.0 { "0 dB".to_owned() } else { format!("{g:+.1} dB") };
+            tempo_slider(ui, label, &shown, &mut app.tone.gains[i], (-MAX_DB, MAX_DB, 0.5), 0.0);
+            // The frequency on a log scale, in steps of 1/24 octave, back home on a double-click.
+            let (lo, hi) = band.range_hz();
+            let mut oct = app.tone.freqs[i].log2();
+            let freq_name = crate::tr!("player-tone-frequency", band = label);
+            tempo_slider(ui, &freq_name, &hz(app.tone.freqs[i]), &mut oct, (lo.log2(), hi.log2(), 1.0 / 24.0), band.default_hz().log2());
+            if oct != app.tone.freqs[i].log2() {
+                app.tone.freqs[i] = round_hz(oct.exp2()).clamp(lo, hi);
+            }
+            if i < 2 {
+                ui.add_space(4.0);
+            }
+        }
+        ui.add_space(4.0);
+        // Always there, so the card keeps its size while the sliders move.
+        widgets::menu_divider(ui);
+        let normal = app.tone == Settings::default();
+        ui.add_enabled_ui(!normal, |ui| {
+            if normal {
+                ui.multiply_opacity(0.4);
+            }
+            if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("ui-back-normal")) {
+                app.tone = Settings::default();
+            }
+        });
+        ui.add_space(4.0);
+        if app.tone != before {
+            app.audio.set_tone(app.tone);
+        }
+    });
+}
+
+/// A frequency as the tone card shows it: "100 Hz", "1.2 kHz", "10 kHz".
+fn hz(f: f32) -> String {
+    if f < 1000.0 {
+        format!("{f:.0} Hz")
+    } else {
+        let k = format!("{:.1}", f / 1000.0);
+        format!("{} kHz", k.strip_suffix(".0").unwrap_or(&k))
+    }
+}
+
+/// A slider's frequency, to the step it's shown in: whole Hz under 1 kHz, 100 Hz over.
+fn round_hz(f: f32) -> f32 {
+    if f < 1000.0 { f.round() } else { (f / 100.0).round() * 100.0 }
+}
+
 /// One of the speed card's sliders: its name and value over it.
 fn tempo_slider(ui: &mut Ui, name: &str, value: &str, v: &mut f32, range: (f32, f32, f32), home: f32) {
     let pad = 10.0;
@@ -2138,8 +2215,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         (plain, album)
     });
     let right_button_step = 40.0;
-    let speed_w = if app.tempo_on { right_button_step } else { 0.0 };
-    // The right-hand buttons left with `fold` of them folded away (see `song_left_fold`), speed too.
+    // The speed button when it's on, and bass, mids and treble's beside the volume always.
+    let speed_w = if app.tempo_on { right_button_step } else { 0.0 } + right_button_step;
+    // The right-hand buttons left with `fold` of them folded away (see `song_left_fold`), speed
+    // and tone too.
     let right_buttons = |fold: usize| bar_right_buttons(fold) + speed_w;
     // How the theme spreads and scales the transport's buttons.
     let spread = [chrome.transport_gap.clamp(0.7, 1.5), bar_scale * chrome.transport_scale.clamp(0.75, 1.5)];
@@ -2655,9 +2734,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if mresp.clicked() {
         super::mini::toggle_mute(app, ui);
     }
+    // Bass, mids and treble, just left of the volume's icon.
+    let ti = Rect::from_center_size(pos2(vi.left() - (size + 16.0).min(right_button_step) / 2.0, cy), vec2((size + 16.0).min(right_button_step), size + 16.0));
+    tone_button(app, ui, ti, size, bar_rest, accent, dot_floor);
     if let Some(g) = time_g.filter(|_| show_time) {
         let gap = if compact_vol { 4.0 } else { 10.0 };
-        let right = vi.left() - gap;
+        let right = ti.left() - gap;
         let at = pos2(right - g.size().x, cy - g.size().y / 2.0);
         let hit = Rect::from_x_y_ranges(right - time_w..=right, at.y..=at.y + g.size().y);
         widgets::time_toggle(ui, hit, at, g, time_c, &mut app.time_left);
