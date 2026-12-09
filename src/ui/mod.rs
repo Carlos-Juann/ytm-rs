@@ -828,6 +828,9 @@ pub struct App {
     eq_on: bool,
     eq_gains: crate::audio::eq::Gains,
     eq_no_clip: bool,
+    /// Bass, mids and treble (the player bar's button beside the volume): each band's
+    /// gain and frequency.
+    tone: crate::audio::tone::Settings,
     /// Crossfeed, mono and balance.
     stereo: crate::audio::stereo::Settings,
     /// Playback speed: whether it's on (saved, and it puts a button in the player bar),
@@ -1045,6 +1048,16 @@ fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
     let mut parts = s.split(',');
     for g in &mut out {
         *g = parts.next()?.trim().parse::<f32>().ok().filter(|v| v.is_finite())?.clamp(-crate::audio::eq::MAX_DB, crate::audio::eq::MAX_DB);
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// The tone control's three gains or frequencies, as saved (clamped when they're used).
+fn parse_three(s: &str) -> Option<[f32; 3]> {
+    let mut out = [0.0; 3];
+    let mut parts = s.split(',');
+    for v in &mut out {
+        *v = parts.next()?.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
     }
     parts.next().is_none().then_some(out)
 }
@@ -1379,6 +1392,16 @@ impl App {
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
             eq_no_clip: get("eq_no_clip").is_none_or(|v| v == "1"),
+            tone: {
+                let mut t = crate::audio::tone::Settings::default();
+                if let Some(g) = get("tone_gains").and_then(|v| parse_three(&v)) {
+                    t.gains = g;
+                }
+                if let Some(f) = get("tone_freqs").and_then(|v| parse_three(&v)) {
+                    t.freqs = f;
+                }
+                t.clamped()
+            },
             stereo: crate::audio::stereo::Settings {
                 crossfeed: get("crossfeed").map(|v| crate::audio::stereo::Crossfeed::from_key(&v)).unwrap_or_default(),
                 mono: get("mono").is_some_and(|v| v == "1"),
@@ -1564,6 +1587,7 @@ impl App {
         app.audio.set_pause_fade(app.pause_fade);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
+        app.audio.set_tone(app.tone);
         app.audio.set_stereo(app.stereo);
         // The entry starts the copy that wrote it: point it at this one, in case it moved.
         if app.autostart != crate::autostart::Start::Off
@@ -2720,6 +2744,8 @@ impl eframe::App for App {
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
+        storage.set_string("tone_gains", self.tone.gains.map(|g| g.to_string()).join(","));
+        storage.set_string("tone_freqs", self.tone.freqs.map(|f| f.to_string()).join(","));
         storage.set_string("crossfeed", self.stereo.crossfeed.key().to_owned());
         storage.set_string("mono", b(self.stereo.mono));
         storage.set_string("balance", self.stereo.balance.to_string());

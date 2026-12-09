@@ -23,6 +23,7 @@ pub mod reverb;
 pub mod spectrum;
 pub mod stereo;
 pub mod tempo;
+pub mod tone;
 
 pub enum AudioCmd {
     /// A decoder is ready for playback generation `generation`; stale generations are dropped.
@@ -170,6 +171,8 @@ pub struct AudioStatus {
     skip_silence: AtomicBool,
     /// The equalizer's settings, applied to everything on its way to the device.
     eq: Arc<eq::EqParams>,
+    /// Bass, mids and treble, right after the equalizer.
+    tone: Arc<tone::ToneParams>,
     /// Crossfeed, mono and balance, after the equalizer.
     stereo: Arc<stereo::StereoParams>,
     /// The reverb, between the equalizer and those.
@@ -739,6 +742,11 @@ impl AudioHandle {
     /// curve's highest boost, leaving room for it in loud songs.
     pub fn set_eq(&self, on: bool, gains: &eq::Gains, no_clip: bool) {
         self.status.eq.set(on, gains, no_clip);
+    }
+
+    /// Bass, mids and treble. Takes effect at once, gliding there.
+    pub fn set_tone(&self, s: tone::Settings) {
+        self.status.tone.set(s);
     }
 
     /// Takes effect at once, gliding there.
@@ -1765,6 +1773,8 @@ struct Bridge {
     /// Here, after the mixer, so one equalizer covers both songs in a crossfade and a
     /// new song or a seek doesn't restart it.
     eq: eq::Eq,
+    /// Bass, mids and treble, likewise.
+    tone: tone::Tone,
     /// Likewise: the last song's tail rings on into the next, or past a seek.
     reverb: reverb::Reverb,
     /// None on a mono device.
@@ -1778,10 +1788,11 @@ impl Bridge {
         let channels = rodio::Source::channels(&source).get();
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
+        let tone = tone::Tone::new(status.tone.clone(), rate, channels);
         let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let stereo = stereo.then(|| stereo::Stereo::new(status.stereo.clone(), rate));
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter }
+        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, tone, reverb, stereo, limiter }
     }
 }
 
@@ -1792,7 +1803,8 @@ impl Iterator for Bridge {
         self.at = (self.at + 1) % self.frame.len();
         if channel == 0 {
             for (c, s) in self.frame.iter_mut().enumerate() {
-                *s = self.eq.process(self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0), c);
+                let x = self.eq.process(self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0), c);
+                *s = self.tone.process(x, c);
             }
             // The room adds to the music's peaks.
             if self.reverb.process(&mut self.frame) {
@@ -3371,7 +3383,8 @@ mod tests {
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (eq, stereo, limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), Some(stereo::Stereo::new(status.stereo.clone(), 48_000)), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let reverb = reverb::Reverb::new(status.reverb.clone(), 48_000);
-        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter };
+        let tone = tone::Tone::new(status.tone.clone(), 48_000, 2);
+        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, tone, reverb, stereo, limiter };
         let (mut eq, mut limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let want = samples.iter().enumerate().map(|(n, s)| limiter.process(eq.process(*s, n % 2), n % 2));
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));
