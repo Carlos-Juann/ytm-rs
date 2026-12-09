@@ -1,15 +1,16 @@
 name: Windows test build
 
 # A portable Windows x64 build of a feature branch, to download and try before merging:
-# the run's "ytm-rs-windows-x64" artifact holds ytm-rs.exe with the portable marker.
-# Nothing is published; the release workflow is untouched.
+# the run's "ytm-rs-windows-x64" artifact holds ytm-rs.exe with the portable marker, and
+# the same zip goes on a prerelease tagged test-<branch>, replaced on every push, which
+# downloads without signing in. The release workflow is untouched.
 on:
   push:
     branches: ["feat/**"]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   windows:
@@ -36,3 +37,20 @@ jobs:
           name: ytm-rs-windows-x64
           path: out/
           if-no-files-found: error
+
+      - name: Zip
+        run: |
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f ytm-rs-windows-x64.zip -C out ytm-rs.exe portable.txt README.md LICENSE
+          if ($LASTEXITCODE) { exit 1 }
+
+      # Replaced on every push: the old one and its tag go first.
+      - name: Prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="test-${GITHUB_REF_NAME//\//-}"
+          gh release delete "$tag" --cleanup-tag --yes || true
+          gh release create "$tag" ytm-rs-windows-x64.zip --prerelease --target "$GITHUB_SHA" \
+            --title "Test build: $GITHUB_REF_NAME" \
+            --notes "Portable Windows x64 build of $GITHUB_REF_NAME at ${GITHUB_SHA::7}, for testing. Unzip and run ytm-rs.exe."
