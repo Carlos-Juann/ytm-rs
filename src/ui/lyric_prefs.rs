@@ -2,7 +2,7 @@
 //! source order (some switched off) with a per-song pick, translation language, and
 //! timing offsets. Also the smoothed clock the lyrics follow.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::lyrics::{Line, LyricsSet, Provider, SyncKind};
 use crate::preset::{LyricStyle, Preset, Weight};
@@ -11,6 +11,7 @@ use crate::preset::{LyricStyle, Preset, Weight};
 pub struct Prefs {
     pub order: Vec<(Provider, bool)>,
     pub target: String,
+    pub skip_translation: BTreeSet<&'static str>,
     pub global_offset: f32,
     pub word_trim: f32,
     pub line_trim: f32,
@@ -66,9 +67,12 @@ impl Prefs {
             order.insert(at, (*p, !p.is_netease()));
         }
         let num = |k: &str| get(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let skipped = get("lyric_skip_languages").unwrap_or_default();
+        let skipped: BTreeSet<_> = skipped.split(',').collect();
         Self {
             order,
             target: get("lyric_lang").filter(|l| !l.is_empty()).unwrap_or_else(|| "en".into()),
+            skip_translation: source_languages().map(|(base, _)| base).filter(|base| skipped.contains(base)).collect(),
             global_offset: num("lyric_offset"),
             word_trim: num("lyric_trim_word"),
             line_trim: num("lyric_trim_line"),
@@ -88,10 +92,19 @@ impl Prefs {
         }
     }
 
+    /// Only skip a language identified by the selected lyrics source.
+    pub fn skips_translation(&self, language: Option<&str>) -> bool {
+        language.is_some_and(|tag| {
+            let base = base_language(tag);
+            self.skip_translation.iter().any(|code| code.eq_ignore_ascii_case(base))
+        })
+    }
+
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         let order: Vec<String> = self.order.iter().map(|(p, on)| if *on { p.key().to_owned() } else { format!("d_{}", p.key()) }).collect();
         storage.set_string("lyric_providers", order.join(","));
         storage.set_string("lyric_lang", self.target.clone());
+        storage.set_string("lyric_skip_languages", self.skip_translation.iter().copied().collect::<Vec<_>>().join(","));
         storage.set_string("lyric_offset", format!("{:.1}", self.global_offset));
         storage.set_string("lyric_trim_word", format!("{:.1}", self.word_trim));
         storage.set_string("lyric_trim_line", format!("{:.1}", self.line_trim));
@@ -99,8 +112,11 @@ impl Prefs {
         storage.set_string("lyric_weight", self.weight.map_or("", Weight::key).to_owned());
         storage.set_string("lyric_deco_scale", format!("{:.2}", self.deco_scale));
         storage.set_string("lyric_look", self.look.clone().unwrap_or_default());
-        storage.set_string("lyric_song_offsets", serde_json::to_string(&self.song_offsets).unwrap_or_default());
-        let pins: HashMap<&String, &str> = self.pins.iter().map(|(k, p)| (k, p.key())).collect();
+        // Sorted, so the same settings always save as the same text (a `HashMap`'s order
+        // changes from run to run, which would rewrite the file with nothing changed).
+        let offsets: BTreeMap<&String, &f32> = self.song_offsets.iter().collect();
+        storage.set_string("lyric_song_offsets", serde_json::to_string(&offsets).unwrap_or_default());
+        let pins: BTreeMap<&String, &str> = self.pins.iter().map(|(k, p)| (k, p.key())).collect();
         storage.set_string("lyric_pins", serde_json::to_string(&pins).unwrap_or_default());
     }
 
@@ -162,13 +178,27 @@ impl Prefs {
     }
 }
 
+fn base_language(tag: &str) -> &str {
+    let base = tag.trim().split(['-', '_']).next().unwrap_or_default();
+    // YouTube uses the older code for Hebrew.
+    if base.eq_ignore_ascii_case("iw") { "he" } else { base }
+}
+
+/// One choice per language, with a catalog code for its localized name.
+pub fn source_languages() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let mut seen = BTreeSet::new();
+    crate::locale::LANGUAGES.iter().filter_map(move |&(code, _, _)| {
+        let base = base_language(code);
+        seen.insert(base).then_some((base, code))
+    })
+}
+
 /// `findBestLanguageMatch`: a translation shipped with the lyrics in the listener's language.
 pub fn shipped_translation<'a>(l: &'a Line, target: &str) -> Option<&'a str> {
-    let base = |s: &str| s.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
     l.translations
         .iter()
         .find(|(lang, _)| lang.eq_ignore_ascii_case(target))
-        .or_else(|| l.translations.iter().find(|(lang, _)| base(lang) == base(target)))
+        .or_else(|| l.translations.iter().find(|(lang, _)| base_language(lang).eq_ignore_ascii_case(base_language(target))))
         .map(|(_, t)| t.as_str())
 }
 
@@ -215,6 +245,64 @@ fn saved_offset_key(k: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings as eframe keeps them: strings by key.
+    #[derive(Default)]
+    struct Strings(HashMap<String, String>);
+
+    impl eframe::Storage for Strings {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn translation_exceptions_follow_the_source_language_and_survive_a_restart() {
+        let mut p = Prefs::load(&|_| None);
+        assert!(!p.skips_translation(Some("de")));
+        p.skip_translation.extend(["ro", "de", "he", "zh"]);
+        let mut storage = Strings::default();
+        p.save(&mut storage);
+        let back = Prefs::load(&|k| storage.0.get(k).cloned());
+        assert_eq!(back.skip_translation, p.skip_translation);
+        for lang in ["ro", "ro_MD", "DE-AT", "iw-IL", "zh-Hant-TW"] {
+            assert!(back.skips_translation(Some(lang)), "{lang}");
+        }
+        for lang in [None, Some(""), Some("und"), Some("fr"), Some("rom")] {
+            assert!(!back.skips_translation(lang));
+        }
+    }
+
+    /// The same picks and offsets save as the same text, however they were put in, and
+    /// load back as they were.
+    #[test]
+    fn unchanged_picks_and_offsets_save_the_same() {
+        let saved = |order: &[&str]| {
+            let mut p = Prefs::load(&|_| None);
+            for (i, id) in order.iter().enumerate() {
+                p.pins.insert((*id).to_owned(), Provider::ALL[i % Provider::ALL.len()]);
+                p.song_offsets.insert(format!("{id}|x"), i as f32);
+            }
+            let mut s = Strings::default();
+            p.save(&mut s);
+            s
+        };
+        let ids = ["d", "a", "c", "b", "f", "e", "h", "g"];
+        let a = saved(&ids);
+        let b = saved(&ids);
+        assert_eq!(a.0["lyric_pins"], b.0["lyric_pins"]);
+        assert_eq!(a.0["lyric_song_offsets"], b.0["lyric_song_offsets"]);
+        let back = Prefs::load(&|k| a.0.get(k).cloned());
+        assert_eq!(back.pins.len(), ids.len());
+        assert_eq!(back.song_offsets.len(), ids.len());
+    }
 
     /// The lyrics look follows the theme until another theme's is picked, and one that's
     /// no longer there is the theme's again.
@@ -299,7 +387,7 @@ mod tests {
     fn set(of: &[Provider]) -> LyricsSet {
         use crate::lyrics::{Lyrics, Sync};
         let line = Line { start: 1000, dur: 1000, text: "la".into(), ..Default::default() };
-        LyricsSet { sources: of.iter().map(|p| Lyrics { lines: vec![line.clone()], sync: Sync::Line, provider: *p, language: None, songwriters: vec![], unison: None }).collect() }
+        LyricsSet { sources: of.iter().map(|p| Lyrics { lines: vec![line.clone()], sync: Sync::Line, provider: *p, language: None, songwriters: vec![], unison: None }).collect(), ..Default::default() }
     }
 
     #[test]

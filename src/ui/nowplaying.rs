@@ -181,7 +181,7 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
             },
         );
     } else if themed && b.mode == BgMode::Solid {
-        painter.rect_filled(rect, 0.0, crate::preset::hex(&look.app.np_solid).unwrap_or(look.solid()));
+        painter.rect_filled(rect, 0.0, crate::preset::colour(&look.app.np_solid).unwrap_or(look.solid()));
     } else if themed {
         painter.rect_filled(rect, 0.0, theme::lerp_color(theme::bg(), app.accent_color(), 0.25));
     }
@@ -360,16 +360,18 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     if switch {
         song_video_switch(app, ui, header);
     }
+    // Where the switch is, for the quality pill to keep clear of.
+    let switch_at = switch.then(|| song_video_switch_at(app, ui, header).0);
     // Its actions (like, download, share…) are for what's heard: a song version
     // standing in for the music video.
     let heard = app.playing_track().cloned().unwrap_or_else(|| track.clone());
-    let lyrics_menu = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    let lyrics_menu = app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some());
     // With the app's own title bar these go in the notches. While now playing closes the
     // notch is the page's again (the account button): they don't come back to the header
     // meanwhile.
     if super::titlebar::notch_shown(ui.ctx()) {
         if app.np_open {
-            notch_header(app, ui, &heard, lyrics_menu, no_lyrics, video_mode);
+            notch_header(app, ui, &heard, lyrics_menu, no_lyrics, video_mode, switch_at);
         }
         return;
     }
@@ -404,7 +406,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
             return;
         }
         ui.add_space(8.0);
-        let (w, focused) = header_extras(app, ui, full_w, t, t, false, no_lyrics, video_mode);
+        let (w, focused) = header_extras(app, ui, full_w, t, t, false, no_lyrics, video_mode, switch_at);
         ui.ctx().data_mut(|d| d.insert_temp(id, (w, focused)));
     });
 }
@@ -412,7 +414,8 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
 /// Now playing's buttons in the notches: the close arrow in its own at the top left, the
 /// ⋯ menu in the window buttons', and Lyrics, Up next and full screen sliding out beside
 /// it when the pointer comes near.
-fn notch_header(app: &mut App, ui: &mut Ui, heard: &crate::model::Track, lyrics_menu: bool, no_lyrics: bool, video_mode: bool) {
+#[allow(clippy::too_many_arguments)]
+fn notch_header(app: &mut App, ui: &mut Ui, heard: &crate::model::Track, lyrics_menu: bool, no_lyrics: bool, video_mode: bool, switch_at: Option<Rect>) {
     use super::titlebar::{NOTCH_BUTTON, Side, notch_button, notch_ui};
     // Now playing's first pass only measures it and draws nothing: the notch would show
     // room for buttons that aren't there.
@@ -446,7 +449,7 @@ fn notch_header(app: &mut App, ui: &mut Ui, heard: &crate::model::Track, lyrics_
     let near = Rect::from_min_max(pos2(slot.right() - NOTCH_BUTTON.x - GAP - full_w - 16.0, slot.top() - 3.0), pos2(slot.right() + 4.0, slot.bottom() + 24.0));
     let (full_w, focused) = if t > 0.0 {
         n.add_space(GAP);
-        header_extras(app, &mut n, full_w, t, shown, true, no_lyrics, video_mode)
+        header_extras(app, &mut n, full_w, t, shown, true, no_lyrics, video_mode, switch_at)
     } else {
         (full_w, false)
     };
@@ -455,9 +458,10 @@ fn notch_header(app: &mut App, ui: &mut Ui, heard: &crate::model::Track, lyrics_
 
 /// Lyrics, Up next (and Comments) and full screen, sliding out `t` of their `full_w`
 /// to the left of the ⋯ menu, `alpha` seen: `compact` in the window buttons' notch.
+/// The quality pill is left out where it would touch the Song/Video switch at `switch_at`.
 /// Their full width now, and whether one has keyboard focus.
 #[allow(clippy::too_many_arguments)]
-fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, compact: bool, no_lyrics: bool, video_mode: bool) -> (f32, bool) {
+fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, compact: bool, no_lyrics: bool, video_mode: bool, switch_at: Option<Rect>) -> (f32, bool) {
     let h = if compact { super::titlebar::NOTCH_BUTTON.y } else { ui.max_rect().height() };
     let (slot, _) = ui.allocate_exact_size(vec2(full_w * t, h), Sense::hover());
     let mut eui = ui.new_child(
@@ -512,7 +516,64 @@ fn header_extras(app: &mut App, ui: &mut Ui, full_w: f32, t: f32, alpha: f32, co
         app.np_tab = if app.np_tab == NpTab::Lyrics { NpTab::Art } else { NpTab::Lyrics };
     }
     focused |= up.has_focus() || rel.has_focus() || lyr.inner.has_focus() || com.is_some_and(|c| c.has_focus());
+    // Leftmost, and quieter than the tabs: what the audio playing is. A click opens Song info.
+    // Left out where the window is too narrow for it beside the Song/Video switch (Song
+    // info's Audio row still says it). The layout is where everything ends up slid out,
+    // so this doesn't change as they slide.
+    let heard = app.playing_track().cloned();
+    let space = if compact { 2.0 } else { 6.0 };
+    if let Some(t) = heard
+        && let Some(info) = app.stream_info_for(&t.id)
+        && let Some(label) = info.short()
+        && pill_fits(Rect::from_x_y_ranges((ui.cursor().right() - space - quality_pill_size(ui, &label, compact).x)..=ui.cursor().right() - space, ui.max_rect().y_range()), switch_at)
+    {
+        ui.add_space(space);
+        let details = [info.full(), Some(info.origin_label())].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let pill = quality_pill(ui, &label, compact).on_hover_text(format!("{details}\n{}", crate::tr!("ui-audio-more")));
+        if pill.clicked() {
+            app.actions.push(Action::SongInfo(t));
+        }
+        focused |= pill.has_focus();
+    }
     (ui.min_rect().width(), focused)
+}
+
+/// Whether the quality pill at `pill` keeps a little clear of the Song/Video switch at `switch_at`.
+fn pill_fits(pill: Rect, switch_at: Option<Rect>) -> bool {
+    switch_at.is_none_or(|s| !pill.intersects(s.expand(8.0)))
+}
+
+fn quality_pill_font(compact: bool) -> (egui::FontId, f32) {
+    if compact { (theme::regular(11.5), super::titlebar::NOTCH_BUTTON.y) } else { (theme::regular(12.5), 34.0) }
+}
+
+/// How big the quality pill with `label` is.
+fn quality_pill_size(ui: &Ui, label: &str, compact: bool) -> Vec2 {
+    let (font, h) = quality_pill_font(compact);
+    let w = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER).size().x;
+    vec2(w + if compact { 18.0 } else { 22.0 }, h)
+}
+
+/// The playing audio's codec and bitrate, as a quiet pill beside Now playing's tabs: dim
+/// text, a faint outline, the tabs' height.
+fn quality_pill(ui: &mut Ui, label: &str, compact: bool) -> egui::Response {
+    let (font, _) = quality_pill_font(compact);
+    let text = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(quality_pill_size(ui, label, compact), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hov = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let radius = rect.height() / 2.0;
+    // Like the tabs: drawn for Now playing's dark backdrop, the notch's own in the notch.
+    let (fill, line, fg) = if compact {
+        (theme::glass(0.04 + 0.08 * hov), theme::glass(0.16), theme::lerp_color(theme::text_dim(), theme::text(), hov))
+    } else {
+        (Color32::from_white_alpha(((0.02 + 0.07 * hov) * 255.0) as u8), Color32::from_white_alpha(40), theme::lerp_color(theme::TEXT.gamma_multiply(0.62), theme::TEXT, hov))
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    widgets::focus_ring(ui, &resp, rect, radius);
+    ui.painter().galley(rect.center() - text.size() / 2.0, text, fg);
+    resp
 }
 
 /// Where now playing's side panel is in sliding in or out.
@@ -1067,7 +1128,8 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
     let over = on_art && ui.rect_contains_pointer(hit);
     let on_controls = pointer.is_some_and(|p| row.contains(p) || seek_hit.expand(8.0).contains(p) || bar.expand(8.0).contains(p) || p.distance(mute_at) < disc(17.0 * s) / 2.0 + 4.0);
     let dragging = ctx.is_being_dragged(vol_id) || app.seek_drag.is_some();
-    let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty());
+    // A held button counts, and a wheel turned for the volume, as for the pointer.
+    let moved = super::pointer_hide::stirred(&ctx) || ui.input(|i| !i.events.is_empty());
     let since = match ctx.data(|d| d.get_temp::<f64>(cover_still_id())) {
         Some(t) if !moved => t,
         _ => {
@@ -1076,12 +1138,19 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
         }
     };
     let busy = on_controls || dragging || egui::Popup::is_any_open(&ctx) || !app.playing();
-    let quiet = !busy && now - since > 2.5;
+    if on_controls || dragging {
+        // In full screen too, where the pointer otherwise goes once it's still.
+        super::pointer_hide::keep(&ctx);
+    }
+    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     // Eased in and out, the dimming and the controls together.
     let shown = theme::anim_bool_soft(&ctx, "np-cover-player", (over || dragging) && !quiet, 0.4);
     if over && !quiet {
-        // To see the pointer has been still long enough.
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        // To see the pointer has been still long enough. Busy (paused, say), it never counts
+        // as still: nothing to wait for, and a paused song would wake the window 4 times a second.
+        if !busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     } else if over {
         ctx.set_cursor_icon(egui::CursorIcon::None);
     }
@@ -1496,14 +1565,20 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     }
 }
 
-/// Song or Video, in the middle of the header, as YouTube Music's own apps have it.
-fn song_video_switch(app: &mut App, ui: &mut Ui, header: Rect) {
+/// Where the Song/Video switch goes: its own row, the header it's centered in.
+fn song_video_switch_at(app: &App, ui: &Ui, header: Rect) -> (Rect, Rect) {
     let look = app.look().now_playing.switch;
     // In the bottom corner, in some themes, rather than in the middle of the header.
     let corner_x = if look.at_right { ui.max_rect().right() - 170.0 } else { ui.max_rect().left() };
     let header = if look.at_corner { Rect::from_min_size(pos2(corner_x, ui.max_rect().bottom() - header.height()), vec2(170.0, header.height())) } else { header };
     let header = header.translate(vec2(0.0, look.y_offset_full.filter(|_| app.fullscreen).unwrap_or(0.0)));
-    let rect = Rect::from_center_size(header.center(), vec2(170.0, header.height()));
+    (Rect::from_center_size(header.center(), vec2(170.0, header.height())), header)
+}
+
+/// Song or Video, in the middle of the header, as YouTube Music's own apps have it.
+fn song_video_switch(app: &mut App, ui: &mut Ui, header: Rect) {
+    let look = app.look().now_playing.switch;
+    let (rect, header) = song_video_switch_at(app, ui, header);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     row.spacing_mut().item_spacing.x = 6.0;
     if look.back.is_some() || look.stroke > 0.0 {
@@ -1742,7 +1817,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let bar_h = 104.0;
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let on_controls = pointer.is_some_and(|p| p.y >= rect.bottom() - bar_h || p.y <= rect.top() + 88.0);
-    let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO || !i.events.is_empty());
+    // A held button counts, and a wheel turned for the volume, as for the pointer.
+    let moved = super::pointer_hide::stirred(&ctx) || ui.input(|i| !i.events.is_empty());
     let since = ctx.data(|d| d.get_temp::<f64>(still_since_id()));
     let since = match since {
         Some(t) if !moved => t,
@@ -1752,13 +1828,16 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         }
     };
     let busy = on_controls || app.seek_drag.is_some() || egui::Popup::is_any_open(&ctx) || !app.playing();
-    let quiet = !busy && now - since > 2.5;
+    let quiet = !busy && now - since > super::pointer_hide::STILL_SECS;
     let shown = theme::anim_bool(&ctx, "video-full-controls", !quiet, 0.25);
-    if !quiet {
-        // To see the pointer has been still long enough.
+    if !quiet && !busy {
+        // To see the pointer has been still long enough. Busy (paused, say), it never counts
+        // as still, so there's nothing to wait for.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    } else if pointer.is_some() {
-        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+    // Full screen hides the pointer once it's still, but not on the controls kept up for it.
+    if on_controls {
+        super::pointer_hide::keep(&ctx);
     }
     if shown <= 0.02 {
         return;
@@ -1897,8 +1976,14 @@ fn video_line_pill(app: &App, ui: &Ui, picture: Rect) {
         ui.painter().rect_filled(r, r.height() / 2.0, theme::shade(0.45));
         r.center() - size / 2.0
     };
-    if let Some(line) = lyrics.lines.iter().find(|l| !l.instrumental && l.start <= t && t < l.start + l.dur) {
-        let g = widgets::galley(ui, &line.text, theme::semibold(15.0), Color32::WHITE, picture.width() - 64.0);
+    if let Some((i, line)) = lyrics.lines.iter().enumerate().find(|(_, l)| !l.instrumental && l.start <= t && t < l.start + l.dur) {
+        let text = if app.show_roman && app.roman_only {
+            let extras = matching_extras(app.lyrics_extras.as_ref(), id, lyrics, &app.lyric_prefs.target);
+            roman_for(line, extras, i).map(karaoke::Roman::text).unwrap_or(&line.text)
+        } else {
+            &line.text
+        };
+        let g = widgets::galley(ui, text, theme::semibold(15.0), Color32::WHITE, picture.width() - 64.0);
         ui.painter().galley(pill(g.size()), g, Color32::WHITE);
         return;
     }
@@ -2154,10 +2239,17 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         return;
     };
     let hide_break_only = app.lyric_prefs.style(app.look()).hide_instrumental_only;
-    if let Some(lyrics) = app.lyric_prefs.choose(&id, &set).and_then(|p| set.get(p)).filter(|l| !hide_break_only || !l.lines.iter().all(|x| x.instrumental)) {
+    let mut open_search = false;
+    let chosen = app
+        .lyric_prefs
+        .choose(&id, &set)
+        .and_then(|p| set.get(p))
+        .or_else(|| app.lyrics_custom.then(|| set.sources.first()).flatten())
+        .filter(|l| !hide_break_only || !l.lines.iter().all(|x| x.instrumental));
+    if let Some(lyrics) = chosen {
         let panel = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 4.0));
         if lyrics.sync == Sync::None {
-            plain_lyrics(app, ui, panel, lyrics);
+            plain_lyrics(app, ui, panel, &id, lyrics);
         } else {
             synced(app, ui, panel, &id, lyrics, now, centered);
         }
@@ -2165,9 +2257,36 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         ui.add_space(rect.height() * 0.4);
         ui.vertical_centered(|ui| {
             ui.label(egui::RichText::new(crate::tr!("player-no-lyrics")).font(theme::semibold(20.0)).color(theme::text_dim()));
+            ui.add_space(14.0);
+            if widgets::pill(ui, crate::tr!("player-search-lyrics"), Some(icon::SEARCH), false).clicked() {
+                open_search = true;
+            }
         });
     }
     app.lyrics = Some((id, set));
+    if open_search {
+        app.open_manual_lyrics_dialog();
+    }
+}
+
+fn matching_extras<'a>(
+    extras: Option<&'a (String, String, String, crate::translate::Extras)>,
+    id: &str,
+    lyrics: &Lyrics,
+    target: &str,
+) -> Option<&'a crate::translate::Extras> {
+    extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e)
+}
+
+fn roman_for<'a>(line: &'a crate::lyrics::Line, extras: Option<&'a crate::translate::Extras>, i: usize) -> Option<karaoke::Roman<'a>> {
+    if line.instrumental {
+        return None;
+    }
+    let usable = |r: &&str| !r.trim().is_empty() && !r.trim().eq_ignore_ascii_case(line.text.trim());
+    if let Some(r) = line.romanization.as_deref().filter(usable) {
+        return Some(if line.timed_roman.is_empty() { karaoke::Roman::Text(r) } else { karaoke::Roman::Timed(&line.timed_roman, r) });
+    }
+    extras?.roman.get(i)?.as_deref().filter(usable).map(karaoke::Roman::Text)
 }
 
 /// Romanization and translation for each line, the way the extension picks them: what
@@ -2180,22 +2299,13 @@ pub(super) fn decorations<'a>(
     id: &str,
     lyrics: &'a Lyrics,
 ) -> (Vec<Option<karaoke::Roman<'a>>>, Vec<Option<&'a str>>) {
-    let extras = extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e);
+    let extras = matching_extras(extras, id, lyrics, target);
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
     let roman = lyrics
         .lines
         .iter()
         .enumerate()
-        .map(|(i, l)| {
-            if !show_roman || l.instrumental {
-                return None;
-            }
-            if let Some(r) = l.romanization.as_deref().filter(|r| !same(r, &l.text)) {
-                return Some(if l.timed_roman.is_empty() { karaoke::Roman::Text(r) } else { karaoke::Roman::Timed(&l.timed_roman, r) });
-            }
-            let r = extras?.roman.get(i)?.as_deref()?;
-            (!same(r, &l.text)).then_some(karaoke::Roman::Text(r))
-        })
+        .map(|(i, l)| if show_roman { roman_for(l, extras, i) } else { None })
         .collect();
     let trans = lyrics
         .lines
@@ -2233,7 +2343,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
-    let (roman, trans) = decorations(app.show_roman, app.show_trans, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+    let translate = app.show_trans && !app.lyric_prefs.skips_translation(lyrics.language.as_deref());
+    let (roman, trans) = decorations(app.show_roman, translate, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2242,6 +2353,9 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         lyrics.unison.hash(&mut h);
         app.theme_id.hash(&mut h);
         app.lyric_prefs.look.hash(&mut h);
+        // An installed theme replaced by a newer version keeps its id, not its place.
+        std::ptr::from_ref(app.lyric_prefs.style(app.look())).hash(&mut h);
+        app.roman_only.hash(&mut h);
         hash_roman(&roman, &mut h);
         trans.hash(&mut h);
         h.finish()
@@ -2250,7 +2364,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let fullscreen = app.fullscreen;
     let glass_chip = app.look().app.glass.instrumental;
     let quick_scroll = app.quick_lyric_scroll;
-    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false, copy_menu: true };
+    let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
     let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
@@ -2322,7 +2436,8 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     }
 }
 
-fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
+fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics) {
+    let extras = matching_extras(app.lyrics_extras.as_ref(), id, lyrics, &app.lyric_prefs.target);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let mut copied = None;
     egui::ScrollArea::vertical().id_salt("plain-lyrics").auto_shrink(false).show(&mut child, |ui| {
@@ -2331,19 +2446,24 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
         let style = app.lyric_prefs.style(app.look());
         let size = style.plain_size().min(rect.width() / 14.0).max(18.0);
         for (i, l) in lyrics.lines.iter().enumerate() {
-            let font = theme::lyric_font_for(&style.font, app.lyric_prefs.weight.unwrap_or(style.weight), size, &l.text);
+            let weight = app.lyric_prefs.weight.unwrap_or(style.weight);
+            let roman = if app.show_roman && app.roman_only { roman_for(l, extras, i) } else { None };
+            let (text, font) = match roman.map(karaoke::Roman::text) {
+                Some(t) => (t, theme::lyric_font_for(&style.font, weight, size, t)),
+                None => (l.text.as_str(), theme::lyric_line_font_for(&style.font, weight, size, &l.text)),
+            };
             let color = theme::with_alpha(Color32::WHITE, 0.85);
-            let resp = if crate::bidi::has_rtl(&l.text) {
+            let resp = if crate::bidi::has_rtl(text) {
                 // Wrapped in reading order, each row in display order; RTL lines start on the right.
                 let width = ui.available_width();
-                let g = super::widgets::galley_wrapped(ui, &l.text, font, color, width, usize::MAX);
+                let g = super::widgets::galley_wrapped(ui, text, font, color, width, usize::MAX);
                 // Right-click only: no Tab stop, as there's nothing for a key to do.
                 let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::CLICK);
-                let x = if crate::bidi::rtl_base(&l.text) { r.right() - g.size().x } else { r.left() };
+                let x = if crate::bidi::rtl_base(text) { r.right() - g.size().x } else { r.left() };
                 ui.painter().galley(pos2(x, r.top()), g, color);
                 resp
             } else {
-                ui.add(egui::Label::new(egui::RichText::new(&l.text).font(font).color(color)).sense(Sense::CLICK))
+                ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).sense(Sense::CLICK))
             };
             copied = karaoke::copy_menu(&resp, lyrics, i).or(copied);
             ui.add_space(size * 0.25);
@@ -2381,7 +2501,7 @@ fn unison_credit(ui: &mut Ui, c: &crate::lyrics::UnisonCredit) {
 }
 
 /// Sync-type colours from the extension's dock (syllable, word, line, unsynced).
-fn sync_color(k: SyncKind) -> Color32 {
+pub(super) fn sync_color(k: SyncKind) -> Color32 {
     match k {
         SyncKind::Syllable => Color32::from_rgb(196, 160, 255),
         SyncKind::Word => Color32::from_rgb(130, 200, 255),
@@ -2390,7 +2510,7 @@ fn sync_color(k: SyncKind) -> Color32 {
     }
 }
 
-fn sync_label(k: SyncKind) -> &'static str {
+pub(super) fn sync_label(k: SyncKind) -> &'static str {
     match k {
         SyncKind::Syllable => crate::tr!("player-sync-syllable"),
         SyncKind::Word => crate::tr!("player-sync-word"),
@@ -2456,7 +2576,7 @@ pub(super) fn heard_action_icons(app: &mut App, ui: &mut Ui, track: &crate::mode
 }
 
 /// The sleep timer on one row, with what's left on it; the choices open beside the menu.
-fn sleep_row(app: &mut App, ui: &mut Ui) {
+pub(super) fn sleep_row(app: &mut App, ui: &mut Ui) {
     let minutes = |m: u64| crate::tr!("player-sleep-minutes", minutes = m);
     let left = match app.sleep {
         None => crate::tr!("player-sleep-off").to_owned(),
@@ -2484,49 +2604,72 @@ fn sleep_row(app: &mut App, ui: &mut Ui) {
 }
 
 fn lyric_options(app: &mut App, ui: &mut Ui) {
-    let Some((id, set)) = app.lyrics.as_ref() else { return };
-    let id = id.clone();
-    let available = app.lyric_prefs.available(set);
-    let Some(shown) = app.lyric_prefs.choose(&id, set) else { return };
-    let n = available.len();
-    let mut pick = None;
-    // One row, the source shown on it; the others open beside the menu.
-    // With only one, the row says so in its tip, so the label stays short.
-    let tip = (n == 1).then(|| crate::tr!("player-only-lyrics-source"));
-    submenu_row(ui, crate::tr!("player-lyrics-source"), shown.name(), Some(sync_color(shown.sync())), tip, n > 1, |ui| {
-        widgets::menu_body(ui, 300.0);
-        for p in &available {
-            if source_row(ui, p.name(), p.sync(), *p == shown) {
-                pick = Some(*p);
-                ui.close();
+    if let Some((id, set)) = app.lyrics.as_ref() {
+        let id = id.clone();
+        let available = app.lyric_prefs.available(set);
+        let shown = app
+            .lyric_prefs
+            .choose(&id, set)
+            .or_else(|| app.lyrics_custom.then(|| set.sources.first().map(|l| l.provider)).flatten());
+        if let Some(shown) = shown {
+            let n = available.len();
+            let mut pick = None;
+            // One row, the source shown on it; the others open beside the menu.
+            // With only one, the row says so in its tip, so the label stays short.
+            let tip = (n <= 1).then(|| crate::tr!("player-only-lyrics-source"));
+            submenu_row(ui, crate::tr!("player-lyrics-source"), shown.name(), Some(sync_color(shown.sync())), tip, n > 1, |ui| {
+                widgets::menu_body(ui, 300.0);
+                for p in &available {
+                    if source_row(ui, p.name(), p.sync(), *p == shown) {
+                        pick = Some(*p);
+                        ui.close();
+                    }
+                }
+            });
+            let name = crate::i18n::lyrics_name(&app.lyric_prefs.target);
+            let tip = crate::tr!("player-translation-language", language = name.as_ref());
+            switch_row(ui, &tip, &mut app.show_trans);
+            switch_row(ui, crate::tr!("settings-romanization"), &mut app.show_roman);
+            // This song's timing for the shown source: ‹ +0.0s ›
+            let off = app.lyric_prefs.song_offset(&id, shown);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, crate::tr!("player-timing"), theme::regular(14.0), theme::text());
+            let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            sub.spacing_mut().item_spacing.x = 2.0;
+            if mini_icon(&mut sub, icon::CHEVRON_RIGHT, crate::tr!("player-lyrics-later"), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
+            }
+            let label = format!("{off:+.1}s").replace("+0.0", "0.0");
+            if mini_text(&mut sub, &label, false, crate::tr!("player-timing-reset")).double_clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, 0.0);
+            }
+            if mini_icon(&mut sub, icon::CHEVRON_LEFT, crate::tr!("player-lyrics-earlier"), true).clicked() {
+                app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
+            }
+            if let Some(p) = pick.filter(|p| *p != shown) {
+                app.lyric_prefs.pick(&id, set, p);
+                crate::downloads::lyrics_picked(&id);
+                log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
+                app.lyric_view.reset();
             }
         }
-    });
-    let name = crate::i18n::lyrics_name(&app.lyric_prefs.target);
-    let tip = crate::tr!("player-translation-language", language = name.as_ref());
-    switch_row(ui, &tip, &mut app.show_trans);
-    switch_row(ui, crate::tr!("settings-romanization"), &mut app.show_roman);
-    // This song's timing for the shown source: ‹ +0.0s ›
-    let off = app.lyric_prefs.song_offset(&id, shown);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, crate::tr!("player-timing"), theme::regular(14.0), theme::text());
-    let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    sub.spacing_mut().item_spacing.x = 2.0;
-    if mini_icon(&mut sub, icon::CHEVRON_RIGHT, crate::tr!("player-lyrics-later"), true).clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
     }
-    let label = format!("{off:+.1}s").replace("+0.0", "0.0");
-    if mini_text(&mut sub, &label, false, crate::tr!("player-timing-reset")).double_clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, 0.0);
+    if widgets::menu_action(ui, Some(icon::SEARCH), crate::tr!("player-search-lyrics")) {
+        app.open_manual_lyrics_dialog();
     }
-    if mini_icon(&mut sub, icon::CHEVRON_LEFT, crate::tr!("player-lyrics-earlier"), true).clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
-    }
-    if let Some(p) = pick.filter(|p| *p != shown) {
-        app.lyric_prefs.pick(&id, set, p);
-        crate::downloads::lyrics_picked(&id);
-        log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
+    if app.lyrics_custom && widgets::menu_action(ui, None, crate::tr!("player-reset-lyrics"))
+        && let Some(track) = app.playing_track().cloned()
+    {
+        app.lyrics = None;
+        app.lyrics_custom = false;
+        app.lyrics_extras = None;
+        app.extras_asked = None;
+        app.lyrics_extras_gen += 1;
         app.lyric_view.reset();
+        // Its answer is the song's lyrics: not asked for again meanwhile.
+        app.lyrics_ask.asked_elsewhere(&track.id, std::time::Instant::now());
+        let edit = app.lyric_edits.begin(&track.id);
+        app.backend.request(crate::backend::Req::ClearCustomLyrics { track, edit });
     }
 }
 
@@ -2654,6 +2797,26 @@ fn mini_text(ui: &mut Ui, text: &str, on: bool, tip: &str) -> egui::Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quality_pill_keeps_clear_of_the_song_video_switch() {
+        use egui::{Rect, pos2, vec2};
+        // A 64 px header `w` wide: the switch (170 px) in its middle, the tabs taking the
+        // right 300 px, and a 110 px pill left of them.
+        let at = |w: f32| {
+            let header = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 64.0));
+            let switch = Rect::from_center_size(header.center(), vec2(170.0, 64.0));
+            let right = w - 300.0;
+            (Rect::from_min_max(pos2(right - 110.0, 15.0), pos2(right, 49.0)), switch)
+        };
+        let (pill, switch) = at(700.0);
+        assert!(!super::pill_fits(pill, Some(switch)), "narrow: hidden");
+        let (pill, switch) = at(1400.0);
+        assert!(super::pill_fits(pill, Some(switch)), "room: shown");
+        // No switch: always room.
+        let (pill, _) = at(700.0);
+        assert!(super::pill_fits(pill, None));
+    }
+
     use super::{is_portrait, lyrics_panel_wanted, overwrite};
     use egui::{Vec2, vec2};
 

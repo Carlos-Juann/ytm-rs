@@ -1,7 +1,7 @@
 //! Songs saved to disk: the audio as YouTube serves it, at the best quality the account
 //! gets, tagged with title, artists, album and cover, in the downloads folder. AAC in an
-//! .m4a, or Opus in an .opus (Ogg) as the setting says. A downloaded song plays from its
-//! file, so it works offline.
+//! .m4a, Opus in an .opus (Ogg), or converted to an .mp3 (`mp3.rs`), as the setting says.
+//! A downloaded song plays from its file, so it works offline.
 //!
 //! `downloads.json` in the data dir maps video ids to their files; a file that was
 //! moved or deleted just stops counting as downloaded. A downloaded song's lyrics are
@@ -11,10 +11,12 @@
 //!
 //! With `per_list` on, an album's or playlist's own download puts its songs in a folder
 //! of their own under the downloads folder. A song is saved once: one downloaded already
-//! (loose, or in another list's folder) stays where it is.
+//! (loose, or in another list's folder) stays where it is. With `per_artist` on too, an
+//! album's folder goes in one named after its artist.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,11 @@ struct Entry {
     /// The album or playlist whose folder it was saved in (`ListFolder::id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<String>,
+    /// The playlists kept downloaded (Liked Music too) it's on disk for, when none of it
+    /// was the listener's asking. Empty: downloaded by hand, or before this was kept, and
+    /// only ever deleted by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept_for: Vec<String>,
 }
 
 impl Entry {
@@ -53,12 +60,25 @@ impl Entry {
     }
 }
 
-/// An album or playlist whose songs go in a folder of their own: its id, and the name
-/// its folder takes (`list_name`).
+/// An album or playlist whose songs go in a folder of their own: its id, the name its
+/// folder takes, and the artist whose folder that one goes in (none: the downloads
+/// folder itself).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListFolder {
     pub id: String,
     pub name: String,
+    pub artist: Option<String>,
+}
+
+impl ListFolder {
+    /// The folder of the album (`album`) or playlist `id`, titled `title`, of `tracks`.
+    /// `by_artist` (the setting): an album with an artist on all its songs goes in that
+    /// artist's folder, under its title alone.
+    pub fn of(id: &str, title: &str, album: bool, tracks: &[Track], by_artist: bool) -> Self {
+        let artist = if album && by_artist { list_artist(tracks) } else { None };
+        let name = if artist.is_some() { title.to_owned() } else { list_name(title, album, tracks) };
+        Self { id: id.to_owned(), name, artist: artist.map(str::to_owned) }
+    }
 }
 
 struct State {
@@ -68,6 +88,8 @@ struct State {
     folder: PathBuf,
     /// Albums and playlists get a folder each (the setting).
     per_list: bool,
+    /// Albums' folders go in one for their artist (the setting).
+    per_artist: bool,
     /// What goes in a file's lyrics tag (the setting).
     file_lyrics: FileLyrics,
     /// The format songs are downloaded in (the setting).
@@ -98,7 +120,7 @@ impl State {
 }
 
 static STATE: LazyLock<RwLock<State>> =
-    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), per_list: false, file_lyrics: FileLyrics::Synced, format: FileFormat::Aac, opus_only: false, gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
+    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), per_list: false, per_artist: false, file_lyrics: FileLyrics::Synced, format: FileFormat::Aac, opus_only: false, gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
 
 /// Music\ytm-rs.
 pub fn default_folder() -> PathBuf {
@@ -140,15 +162,18 @@ pub enum FileFormat {
     Aac,
     /// Opus in an .opus (Ogg): YouTube's best stream for most songs.
     Opus,
+    /// Converted to an .mp3 from YouTube's stream: plays everywhere, a step down in quality.
+    Mp3,
 }
 
 impl FileFormat {
-    pub const ALL: [Self; 2] = [Self::Aac, Self::Opus];
+    pub const ALL: [Self; 3] = [Self::Aac, Self::Opus, Self::Mp3];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Aac => "aac",
             Self::Opus => "opus",
+            Self::Mp3 => "mp3",
         }
     }
 
@@ -203,7 +228,7 @@ static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// tags stay, and so does when the file was last changed, which the library sorts by.
 fn unfragment_all(paths: Vec<PathBuf>) {
     let mut fixed = 0;
-    for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == "m4a")) {
+    for path in paths.iter().filter(|p| Container::of_path(p) == Some(Container::M4a)) {
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         if !crate::m4a::is_fragmented(path).unwrap_or(false) {
             continue;
@@ -289,6 +314,34 @@ pub fn per_list() -> bool {
 
 pub fn set_per_list(on: bool) {
     STATE.write().unwrap().per_list = on;
+}
+
+/// Whether an album's folder goes in one named after its artist.
+pub fn per_artist() -> bool {
+    STATE.read().unwrap().per_artist
+}
+
+pub fn set_per_artist(on: bool) {
+    STATE.write().unwrap().per_artist = on;
+}
+
+/// Settings › Downloads › Delete songs that leave kept playlists.
+static CLEANUP: AtomicBool = AtomicBool::new(false);
+
+/// Whether songs a playlist kept downloaded saved go when it no longer lists them.
+pub fn cleanup() -> bool {
+    CLEANUP.load(Ordering::Relaxed)
+}
+
+/// Turned off, every song saved for a kept playlist is the listener's from then on.
+pub fn set_cleanup(on: bool) {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    CLEANUP.store(on, Ordering::Relaxed);
+}
+
+/// Whether the song `id` has an entry, its file there or not.
+pub fn indexed(id: &str) -> bool {
+    STATE.read().unwrap().index.contains_key(id)
 }
 
 pub fn format() -> FileFormat {
@@ -393,7 +446,7 @@ fn retime_settled(video_id: &str, wait: impl FnOnce()) -> bool {
 pub fn pick_folder(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        if let Some(dir) = rfd::FileDialog::new().set_title(crate::tr!("settings-download-folder")).set_directory(folder()).pick_folder() {
+        if let Some(dir) = crate::ui::picking(|| rfd::FileDialog::new().set_title(crate::tr!("settings-download-folder")).set_directory(folder()).pick_folder()) {
             set_folder(dir);
             ctx.request_repaint();
         }
@@ -478,11 +531,11 @@ enum Shown {
 }
 
 /// What Show in folder shows of a list: the folder its songs were saved in (`own`), one
-/// right under the downloads folder `root` before one elsewhere; else the first of its
+/// under the downloads folder `root` (`is_list_dir`) before one elsewhere; else the first of its
 /// songs' files (`files`, in its order) in the folder that has most of them.
 fn to_show(own: Vec<PathBuf>, files: Vec<PathBuf>, root: &Path) -> Option<Shown> {
     let dirs = || own.iter().filter_map(|p| p.parent());
-    if let Some(dir) = dirs().filter(|d| d.parent().is_some_and(|r| same_dir(r, root))).min().or_else(|| dirs().min()) {
+    if let Some(dir) = dirs().filter(|d| is_list_dir(d, root)).min().or_else(|| dirs().min()) {
         return Some(Shown::Folder(dir.to_path_buf()));
     }
     // Each file once (two rows can be one song), in the list's order.
@@ -792,7 +845,7 @@ fn from_tags(id: &str, path: &Path) -> Track {
     }
 }
 
-/// What a downloaded file's tags say, .m4a or .opus.
+/// What a downloaded file's tags say, .m4a, .opus or .mp3.
 #[derive(Default, Debug, PartialEq)]
 struct FileTags {
     title: Option<String>,
@@ -814,12 +867,80 @@ const TRACK_NUMBER: &str = "TRACKNUMBER";
 const ADVISORY: &str = "ITUNESADVISORY";
 const LYRICS: &str = "LYRICS";
 
-fn is_opus(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "opus")
+/// ID3v2 frames and descriptions; the explicit one as a TXXX, as in an .opus.
+const ID3_TITLE: &str = "TIT2";
+const ID3_ARTIST: &str = "TPE1";
+const ID3_ALBUM_ARTIST: &str = "TPE2";
+const ID3_ALBUM: &str = "TALB";
+const ID3_TRACK: &str = "TRCK";
+/// Several artists in one TPE1, as Windows writes and reads them.
+const ID3_ARTISTS_SEP: &str = "; ";
+
+/// What a downloaded file is, which says how it's tagged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Container {
+    /// AAC in MP4.
+    M4a,
+    /// Opus in Ogg.
+    Opus,
+    Mp3,
+}
+
+impl Container {
+    /// A file's, by its name: as it was saved.
+    fn of_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()? {
+            "m4a" => Some(Self::M4a),
+            "opus" => Some(Self::Opus),
+            "mp3" => Some(Self::Mp3),
+            _ => None,
+        }
+    }
+
+    /// Downloaded audio's, by how it starts. WebM (Opus as YouTube sends it) is none of
+    /// these until it's laid out as Ogg.
+    fn of_bytes(audio: &[u8]) -> Option<Self> {
+        if audio.get(4..8) == Some(b"ftyp") {
+            Some(Self::M4a)
+        } else if audio.starts_with(b"OggS") {
+            Some(Self::Opus)
+        } else if crate::mp3::is_mp3(audio) {
+            Some(Self::Mp3)
+        } else {
+            None
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            Self::M4a => "m4a",
+            Self::Opus => "opus",
+            Self::Mp3 => "mp3",
+        }
+    }
 }
 
 fn read_tags(path: &Path) -> anyhow::Result<FileTags> {
-    if is_opus(path) {
+    let container = Container::of_path(path);
+    if container == Some(Container::Mp3) {
+        let tag = mp3_tags(path)?;
+        let text = |id: &'static str| tag.get_text(&id3_id(id)).map(str::to_owned);
+        let pictures = || tag.iter().filter_map(|f| match f {
+            lofty::id3::v2::Frame::Picture(p) => Some(&p.picture),
+            _ => None,
+        });
+        let front = pictures().find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront).or_else(|| pictures().next());
+        return Ok(FileTags {
+            title: text(ID3_TITLE),
+            artists: tag.get_texts(&id3_id(ID3_ARTIST)).into_iter().flatten().flat_map(|a| a.split(ID3_ARTISTS_SEP)).map(str::to_owned).collect(),
+            album: text(ID3_ALBUM),
+            track_nr: tag.get_text(&id3_id(ID3_TRACK)).and_then(|n| n.split('/').next()?.trim().parse().ok()),
+            explicit: tag.get_user_text(ADVISORY) == Some("1"),
+            cover: front.map(|p| p.data().to_vec()),
+            lyrics: tag.unsync_text().next().map(|l| l.content.to_string()),
+        });
+    }
+    if container == Some(Container::Opus) {
         use lofty::ogg::OggPictureStorage;
         let tag = opus_tags(path)?;
         let text = |key| tag.get(key).map(str::to_owned);
@@ -855,6 +976,29 @@ fn opus_tags(path: &Path) -> anyhow::Result<lofty::ogg::tag::VorbisComments> {
     Ok(opus.vorbis_comments().clone())
 }
 
+fn id3_id(id: &'static str) -> lofty::id3::v2::FrameId<'static> {
+    lofty::id3::v2::FrameId::Valid(std::borrow::Cow::Borrowed(id))
+}
+
+/// An .mp3 file's ID3v2 tag (empty when it has none).
+fn mp3_tags(path: &Path) -> anyhow::Result<lofty::id3::v2::Id3v2Tag> {
+    use lofty::prelude::*;
+    let mut file = std::fs::File::open(path)?;
+    let mut mp3 = lofty::mpeg::MpegFile::read_from(&mut file, lofty::config::ParseOptions::new().read_properties(false))?;
+    Ok(mp3.remove_id3v2().unwrap_or_default())
+}
+
+/// How .mp3 tags are written: ID3v2.3, which Windows' Explorer and its players read.
+fn id3_options() -> lofty::config::WriteOptions {
+    lofty::config::WriteOptions::default().use_id3v23(true)
+}
+
+/// The lyrics frame: unsynchronized lyrics, as other players read them (LRC when timed).
+fn id3_lyrics(text: &str) -> lofty::id3::v2::Frame<'static> {
+    let frame = lofty::id3::v2::UnsynchronizedTextFrame::new(lofty::TextEncoding::UTF16, *b"XXX", String::new(), text.to_owned());
+    lofty::id3::v2::Frame::UnsynchronizedText(frame)
+}
+
 /// A downloaded song that was saved without its plays (the list it came from had none).
 pub fn lacks_plays(video_id: &str) -> bool {
     STATE.read().unwrap().index.get(video_id).and_then(|e| e.track.as_ref()).is_some_and(|t| t.plays.is_none())
@@ -883,64 +1027,230 @@ fn lyrics_file(video_id: &str) -> Option<PathBuf> {
     (!id.is_empty()).then(|| dir.join(format!("{id}.json")))
 }
 
+/// A downloaded song's lyrics file: every source that had lyrics, and the source its
+/// audio file's lyrics tag was last written from.
+#[derive(Serialize, Deserialize)]
+struct SavedLyrics {
+    #[serde(flatten)]
+    set: LyricsSet,
+    /// The source's key ("" for none). Not there in lyrics saved before it was kept: their
+    /// file's tag is brought in line once, the next time the song plays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tagged: Option<String>,
+}
+
+fn read_saved(file: &Path) -> Option<SavedLyrics> {
+    let saved: SavedLyrics = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    (!saved.set.sources.is_empty()).then_some(saved)
+}
+
 /// The lyrics saved for a downloaded song, every source that had them.
 pub fn saved_lyrics(video_id: &str) -> Option<LyricsSet> {
     path(video_id)?;
-    let set: LyricsSet = serde_json::from_slice(&std::fs::read(lyrics_file(video_id)?).ok()?).ok()?;
-    (!set.sources.is_empty()).then_some(set)
+    read_saved(&lyrics_file(video_id)?).map(|s| s.set)
+}
+
+/// How long ago a downloaded song's lyrics were last saved. None when unknown, or when
+/// the file is dated later than now (the clock was put back): they're looked up again.
+pub fn saved_lyrics_age(video_id: &str) -> Option<std::time::Duration> {
+    file_age(&lyrics_file(video_id)?)
+}
+
+fn file_age(file: &Path) -> Option<std::time::Duration> {
+    let saved = std::fs::metadata(file).ok()?.modified().ok()?;
+    std::time::SystemTime::now().duration_since(saved).ok()
 }
 
 /// Keep a downloaded song's lyrics for offline, and bring the file's lyrics tag (for
 /// other players) up to date. Nothing for a song that isn't downloaded, or lyrics that
 /// are empty.
 pub fn save_lyrics(video_id: &str, set: &LyricsSet) {
+    save_lyrics_if(video_id, set, || true);
+}
+
+/// `save_lyrics`, when `keep` (asked once it's this write's turn) still wants it: an
+/// automatic look that finished after custom lyrics were saved doesn't write over them.
+pub fn save_lyrics_if(video_id: &str, set: &LyricsSet, keep: impl FnOnce() -> bool) {
     let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) else { return };
     if set.sources.is_empty() {
         return;
     }
-    let saved = file.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(&file, serde_json::to_vec(set).unwrap_or_default()));
+    // The lyrics and the tag noted with them are written together, so a retag can't put
+    // back what they replace.
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if keep() {
+        save_locked(&audio, &file, video_id, set, chosen_source);
+    }
+}
+
+/// Write `set` to the lyrics `file` and `audio`'s tag. Call with `WRITING` held. A tag
+/// that couldn't be written isn't noted: it's tried again the next time the song plays.
+fn save_locked(audio: &Path, file: &Path, video_id: &str, set: &LyricsSet, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>) {
+    let tagged = tag_lyrics_locked(audio, video_id, set, chosen).map(tag_key);
+    let json = serde_json::to_vec(&SavedLyrics { set: set.clone(), tagged }).unwrap_or_default();
+    let saved = file.parent().map(std::fs::create_dir_all).transpose().and_then(|_| std::fs::write(file, json));
     if let Err(e) = saved {
         log::warn!("couldn't save the lyrics of {video_id}: {e}");
-        return;
     }
-    tag_lyrics(&audio, video_id, set);
+}
+
+/// A downloaded song's custom lyrics were cleared: it keeps the automatic `set` instead,
+/// and when the look finished and found none, the custom lyrics it was saved and tagged
+/// with go, its other tags staying. A look that failed part way (`incomplete`) and found
+/// nothing leaves the file and tag alone. Nothing when `keep` (asked once it's this
+/// write's turn) no longer wants it, as when custom lyrics were saved again meanwhile.
+/// The saved lyrics that couldn't be removed are an error.
+pub fn reset_lyrics(video_id: &str, set: &LyricsSet, keep: impl FnOnce() -> bool) -> std::io::Result<()> {
+    let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) else { return Ok(()) };
+    reset_files(&audio, &file, video_id, set, chosen_source, keep)
+}
+
+fn reset_files(audio: &Path, file: &Path, video_id: &str, set: &LyricsSet, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>, keep: impl FnOnce() -> bool) -> std::io::Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !keep() {
+        return Ok(());
+    }
+    if !set.sources.is_empty() {
+        save_locked(audio, file, video_id, set, chosen);
+        return Ok(());
+    }
+    if set.incomplete {
+        return Ok(());
+    }
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    if let Some(container) = Container::of_path(audio)
+        && let Err(e) = write_lyrics(audio, container, None)
+    {
+        log::warn!("couldn't clear the lyrics tag of {}: {e:#}", audio.display());
+    }
+    Ok(())
+}
+
+/// A downloaded song with custom lyrics keeps those: saved and tagged when what it has
+/// is something else (they were set before it was downloaded, say), and a tag that
+/// couldn't be written is tried again. `custom` is read once it's this write's turn, so
+/// a reset or newer save meanwhile isn't undone.
+pub fn keep_custom_lyrics(video_id: &str, custom: impl FnOnce() -> Option<LyricsSet>) {
+    let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) else { return };
+    keep_custom_files(&audio, &file, video_id, chosen_source, custom);
+}
+
+fn keep_custom_files(audio: &Path, file: &Path, video_id: &str, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>, custom: impl FnOnce() -> Option<LyricsSet>) {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = custom().filter(|s| !s.sources.is_empty()) else { return };
+    let json = |s: &LyricsSet| serde_json::to_value(s).ok();
+    match read_saved(file) {
+        Some(saved) if json(&saved.set) == json(&set) => {
+            sync_tag_locked(audio, file, video_id, chosen, saved, false);
+        }
+        _ => save_locked(audio, file, video_id, &set, chosen),
+    }
 }
 
 /// Bring a downloaded song's lyrics tag in line with its saved lyrics.
 fn retag(video_id: &str) {
-    if let (Some(audio), Some(set)) = (path(video_id), saved_lyrics(video_id)) {
-        tag_lyrics(&audio, video_id, &set);
+    if let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) {
+        sync_tag(&audio, &file, video_id, chosen_source, true);
     }
 }
 
-/// Write the lyrics tag `video_id`'s file should have, when it has something else.
-fn tag_lyrics(audio: &Path, video_id: &str, set: &LyricsSet) {
-    // Only .m4a and .opus files are tagged (title, cover and all).
-    if !audio.extension().is_some_and(|e| e == "m4a" || e == "opus") {
-        return;
+/// A downloaded song plays with lyrics saved recently enough not to be looked up again:
+/// when the source its file's tag should hold has changed since it was written (the
+/// source order did, say), the tag follows. No lookup, and nothing written otherwise.
+pub fn follow_lyric_choice(video_id: &str) {
+    if let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) {
+        sync_tag(&audio, &file, video_id, chosen_source, false);
     }
-    // What it should hold is worked out once it's this one's turn, so a write that waited
-    // can't put back a pick or setting that a write before it already replaced.
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+/// Retag `audio` from the lyrics saved in `file` (`always`, or when the source `chosen`
+/// picks isn't the one last tagged), and note the source there, leaving the file's age
+/// as it was: it still says when the lyrics were last looked up. True when it retagged;
+/// a tag that couldn't be written isn't noted.
+fn sync_tag(audio: &Path, file: &Path, video_id: &str, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>, always: bool) -> bool {
+    // Read once it's this one's turn, so lyrics saved meanwhile aren't written over.
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(saved) = read_saved(file) else { return false };
+    sync_tag_locked(audio, file, video_id, chosen, saved, always)
+}
+
+/// `sync_tag` with `WRITING` held and `saved` read from `file` under it.
+fn sync_tag_locked(audio: &Path, file: &Path, video_id: &str, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>, mut saved: SavedLyrics, always: bool) -> bool {
+    let behind = |saved: &SavedLyrics, key: &str| saved.tagged.as_deref() != Some(key);
+    if !always && !behind(&saved, &tag_key(chosen(video_id, &saved.set))) {
+        return false;
+    }
+    // What's noted is the source the tag was just written from.
+    let Some(source) = tag_lyrics_locked(audio, video_id, &saved.set, chosen) else { return false };
+    let key = tag_key(source);
+    if behind(&saved, &key) {
+        saved.tagged = Some(key);
+        let modified = std::fs::metadata(file).and_then(|m| m.modified());
+        let kept = std::fs::write(file, serde_json::to_vec(&saved).unwrap_or_default())
+            .and_then(|_| std::fs::File::options().write(true).open(file)?.set_modified(modified?));
+        if let Err(e) = kept {
+            log::warn!("couldn't note the lyrics tag of {video_id}: {e}");
+        }
+    }
+    true
+}
+
+/// The source `video_id`'s file's lyrics tag is written from, by the listener's choice.
+fn chosen_source(video_id: &str, set: &LyricsSet) -> Option<Provider> {
+    let c = CHOICE.read().unwrap();
+    crate::lyrics::choose(&c.order, &c.pins, video_id, set)
+}
+
+fn tag_key(source: Option<Provider>) -> String {
+    source.map_or("", |p| p.key()).to_owned()
+}
+
+/// Write the lyrics tag `video_id`'s file should have, when it has something else. Call
+/// with `WRITING` held: what it should hold is worked out once it's this one's turn, so a
+/// write that waited can't put back a pick or setting that a write before it replaced.
+/// The source (`chosen` picks it) the tag was written from, or that it would be for a
+/// file that has none; None when the tag couldn't be written.
+fn tag_lyrics_locked(audio: &Path, video_id: &str, set: &LyricsSet, chosen: impl Fn(&str, &LyricsSet) -> Option<Provider>) -> Option<Option<Provider>> {
+    let source = chosen(video_id, set);
+    // Only .m4a, .opus and .mp3 files are tagged (title, cover and all).
+    let Some(container) = Container::of_path(audio) else { return Some(source) };
     let want = {
         let c = CHOICE.read().unwrap();
-        let source = crate::lyrics::choose(&c.order, &c.pins, video_id, set);
         let shift = source.and_then(|p| c.offsets.get(&format!("{video_id}|{}", p.key()))).map_or(0, |s| (s * 1000.0).round() as i32);
         tag_text(set, source, file_lyrics(), shift)
     };
-    if let Err(e) = write_lyrics(audio, want.as_deref()) {
-        log::warn!("couldn't tag the lyrics of {}: {e:#}", audio.display());
+    match write_lyrics(audio, container, want.as_deref()) {
+        Ok(()) => Some(source),
+        Err(e) => {
+            log::warn!("couldn't tag the lyrics of {}: {e:#}", audio.display());
+            None
+        }
     }
 }
 
-/// Set an .m4a or .opus file's lyrics tag to `want` (none: no tag), when it holds
+/// Set an .m4a, .opus or .mp3 file's lyrics tag to `want` (none: no tag), when it holds
 /// something else. Written to a copy that then takes the file's place, as a download
 /// is: a write cut short (the app quit, the disk full) leaves the song as it was.
-fn write_lyrics(audio: &Path, want: Option<&str>) -> anyhow::Result<()> {
-    let ext = audio.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    let part = audio.with_extension(format!("{ext}.lyrics.part"));
+fn write_lyrics(audio: &Path, container: Container, want: Option<&str>) -> anyhow::Result<()> {
+    let part = audio.with_extension(format!("{}.lyrics.part", container.ext()));
     let written = (|| -> anyhow::Result<()> {
-        if is_opus(audio) {
+        if container == Container::Mp3 {
+            use lofty::prelude::*;
+            let mut tag = mp3_tags(audio)?;
+            let has = tag.unsync_text().next().map(|l| l.content.as_ref());
+            if has == want && tag.unsync_text().count() <= 1 {
+                return Ok(());
+            }
+            tag.remove(&id3_id("USLT")).for_each(drop);
+            if let Some(w) = want {
+                tag.insert(id3_lyrics(w));
+            }
+            std::fs::copy(audio, &part)?;
+            tag.save_to_path(&part, id3_options())?;
+        } else if container == Container::Opus {
             use lofty::prelude::*;
             let mut tag = opus_tags(audio)?;
             if tag.get(LYRICS) == want {
@@ -990,7 +1300,11 @@ pub fn open(video_id: &str) -> Option<Arc<Shared>> {
     let file = resolve_playback(video_id, false, false, |_, _, _| true)?;
     let data = std::fs::read(&file.path).ok()?;
     log::info!("{video_id}: playing the downloaded file");
-    Some(Shared::from_bytes(data, file.duration_ms, file.loudness_db))
+    let ext = file.path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let info = crate::quality::StreamInfo::downloaded(ext, &data, file.duration_ms);
+    let shared = Shared::from_bytes(data, file.duration_ms, file.loudness_db);
+    shared.set_info(info);
+    Some(shared)
 }
 
 /// Write a downloaded song into the folder (`list`'s own, given one) and remember it.
@@ -1006,7 +1320,7 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
         (st.index.get(&t.id).map(|e| (e.path.clone(), e.list.clone())), folders(&st.index), st.folder.clone())
     };
     // Saved again, a song of a list's folder goes back in it (it stays that list's).
-    let kept = mine.as_ref().and_then(|(p, list)| Some((p.parent()?, list.as_ref()?))).filter(|(d, _)| d.parent().is_some_and(|r| same_dir(r, &root)));
+    let kept = mine.as_ref().and_then(|(p, list)| Some((p.parent()?, list.as_ref()?))).filter(|(d, _)| is_list_dir(d, &root));
     let (folder, list) = match (kept, list) {
         (Some((dir, id)), _) => (dir.to_path_buf(), Some(id.clone())),
         (None, Some(l)) => (list_dir(&dirs, &root, l), Some(l.id.clone())),
@@ -1014,12 +1328,13 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
     };
     std::fs::create_dir_all(&folder)?;
     // Opus comes as WebM, and is saved as Ogg, which other players and tag editors take.
-    let mp4 = audio.get(4..8) == Some(b"ftyp");
-    let ogg = match mp4 {
-        true => None,
-        false => crate::opus::webm_to_ogg(audio).inspect_err(|e| log::warn!("{}: kept as WebM, not Ogg: {e:#}", t.id)).ok(),
+    let given = Container::of_bytes(audio);
+    let ogg = match given {
+        Some(_) => None,
+        None => crate::opus::webm_to_ogg(audio).inspect_err(|e| log::warn!("{}: kept as WebM, not Ogg: {e:#}", t.id)).ok(),
     };
-    let ext = if mp4 { "m4a" } else if ogg.is_some() { "opus" } else { "webm" };
+    let container = given.or(ogg.as_ref().map(|_| Container::Opus));
+    let ext = container.map_or("webm", Container::ext);
     // A file already there for this song is replaced; another song's isn't.
     let mine = mine.map(|(p, _)| p);
     let stem = file_stem(t);
@@ -1032,7 +1347,7 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
     let part = path.with_extension(format!("{ext}.part"));
     let audio = match ogg {
         Some(ogg) => ogg,
-        None if mp4 => crate::m4a::unfragment(audio).unwrap_or_else(|| {
+        None if given == Some(Container::M4a) => crate::m4a::unfragment(audio).unwrap_or_else(|| {
             // YouTube's files say they're DASH segments ("dash" brand); as a file of its
             // own, call it audio, which some players and Explorer go by.
             let mut audio = audio.to_vec();
@@ -1047,10 +1362,11 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
     // A retag of the file this replaces doesn't land between.
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::write(&part, &audio)?;
-    let tagged = match ext {
-        "m4a" => tag(&part, t, cover),
-        "opus" => tag_opus(&part, t, cover),
-        _ => Ok(()),
+    let tagged = match container {
+        Some(Container::M4a) => tag(&part, t, cover),
+        Some(Container::Opus) => tag_opus(&part, t, cover),
+        Some(Container::Mp3) => tag_mp3(&part, t, cover),
+        None => Ok(()),
     };
     if let Err(e) = tagged {
         // Untagged audio still plays; keep it, as it was before a write cut short.
@@ -1062,14 +1378,14 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
     {
         let mut st = STATE.write().unwrap();
         // Saved again, it stays the song version of the videos it was already.
-        let (mut first, mut videos) = st.index.get(&t.id).map(|e| (e.stands_for.clone(), e.videos.clone())).unwrap_or_default();
+        let (mut first, mut videos, kept_for) = st.index.get(&t.id).map(|e| (e.stands_for.clone(), e.videos.clone(), e.kept_for.clone())).unwrap_or_default();
         if let Some(v) = stands_for {
             add_video(&mut first, &mut videos, &v);
         }
         let song = first.is_some().then(|| t.clone());
         let track = Some(t.clone());
         st.gone.remove(&t.id);
-        st.index.insert(t.id.clone(), Entry { path: path.clone(), duration_ms, loudness_db, stands_for: first, videos, song, track, list });
+        st.index.insert(t.id.clone(), Entry { path: path.clone(), duration_ms, loudness_db, stands_for: first, videos, song, track, list, kept_for });
         st.saved.push(t.id.clone());
         st.relink();
     }
@@ -1082,6 +1398,16 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
 /// `None`: it wasn't downloaded (or was already deleted), so there was nothing to do.
 pub fn delete(video_id: &str) -> anyhow::Result<Option<PathBuf>> {
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = delete_held(video_id)?;
+    drop(_writing);
+    if path.is_some() {
+        write_index();
+    }
+    Ok(path)
+}
+
+/// `delete`, with `WRITING` held and the index left to the caller to save.
+fn delete_held(video_id: &str) -> anyhow::Result<Option<PathBuf>> {
     let (path, shared) = {
         let st = STATE.read().unwrap();
         let Some(path) = st.index.get(video_id).map(|e| e.path.clone()) else {
@@ -1110,9 +1436,121 @@ pub fn delete(video_id: &str) -> anyhow::Result<Option<PathBuf>> {
         st.gone.remove(video_id);
         st.relink();
     }
-    drop(_writing);
-    write_index();
     Ok(Some(path))
+}
+
+/// The song `id`, just saved at `path` for the playlists kept downloaded `lists` alone,
+/// goes when they all let it go (with the setting on). Only that entry, and only while
+/// it's still that file: a video it's the song version of is left as it is.
+pub fn tag_kept(id: &str, path: &Path, lists: &[String]) {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !cleanup() || lists.is_empty() {
+        return;
+    }
+    let changed = match STATE.write().unwrap().index.get_mut(id) {
+        Some(e) if e.path == path && e.kept_for != lists => {
+            e.kept_for = lists.to_vec();
+            true
+        }
+        _ => false,
+    };
+    drop(_writing);
+    if changed {
+        write_index();
+    }
+}
+
+/// The songs of `ids` (a music video's song version for a video) are the listener's now,
+/// downloaded by hand: no kept playlist lets them go. Songs not downloaded are left out.
+pub fn clear_kept(ids: &[String]) {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = {
+        let mut st = STATE.write().unwrap();
+        let State { index, by_video, .. } = &mut *st;
+        let mut changed = false;
+        for id in ids {
+            let songs = by_video.get(id).into_iter().flatten().chain(index.contains_key(id).then_some(id));
+            let songs: Vec<String> = songs.cloned().collect();
+            for song in songs {
+                if let Some(e) = index.get_mut(&song)
+                    && !e.kept_for.is_empty()
+                {
+                    e.kept_for.clear();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    };
+    drop(_writing);
+    if changed {
+        write_index();
+    }
+}
+
+/// The playlists kept downloaded are `kept`, and `lists` the songs each lists, read whole.
+/// A song on disk for a playlist no longer kept is the listener's from then on, as
+/// stopping keeps what's downloaded. With every kept playlist in `lists`, the songs saved
+/// for them take on each that lists them and let go of each that doesn't, and one none
+/// of its playlists lists any more is taken off disk; with any missing, nothing else is
+/// done. With the setting off, every song is the listener's. Returns the songs deleted.
+pub fn relist(kept: &[String], lists: &[(String, Vec<String>)]) -> Vec<(String, PathBuf)> {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let (freed, changed) = {
+        let mut st = STATE.write().unwrap();
+        let lists: Vec<(&str, HashSet<&str>)> = lists.iter().map(|(id, songs)| (id.as_str(), songs.iter().map(String::as_str).collect())).collect();
+        let whole = kept.iter().all(|k| lists.iter().any(|(id, _)| id == k));
+        match cleanup() {
+            true => relist_index(&mut st.index, kept, whole.then_some(&lists[..])),
+            false => relist_index(&mut st.index, &[], None),
+        }
+    };
+    let mut deleted = Vec::new();
+    for id in &freed {
+        match delete_held(id) {
+            Ok(Some(path)) => deleted.push((id.clone(), path)),
+            Ok(None) => {}
+            Err(e) => log::warn!("{id}: not kept downloaded any more, but couldn't be deleted: {e:#}"),
+        }
+    }
+    drop(_writing);
+    if changed {
+        write_index();
+    }
+    if !deleted.is_empty() {
+        log::info!("deleted {} songs no playlist kept downloaded lists any more", deleted.len());
+    }
+    deleted
+}
+
+/// `relist`'s look through the index, with `lists` none when not all are there. Returns
+/// the songs no kept playlist wants any more, and whether anything changed.
+fn relist_index(index: &mut HashMap<String, Entry>, kept: &[String], lists: Option<&[(&str, HashSet<&str>)]>) -> (Vec<String>, bool) {
+    let (mut freed, mut changed) = (Vec::new(), false);
+    for (id, e) in index.iter_mut().filter(|(_, e)| !e.kept_for.is_empty()) {
+        if e.kept_for.iter().any(|l| !kept.contains(l)) {
+            e.kept_for.clear();
+            changed = true;
+            continue;
+        }
+        let Some(lists) = lists else { continue };
+        for (list, listed) in lists {
+            let lists_it = listed.contains(id.as_str()) || e.stands_for.iter().chain(&e.videos).any(|v| listed.contains(v.as_str()));
+            let had = e.kept_for.iter().any(|l| l == list);
+            if lists_it && !had {
+                e.kept_for.push((*list).to_owned());
+                changed = true;
+            } else if !lists_it && had {
+                e.kept_for.retain(|l| l != list);
+                changed = true;
+            }
+        }
+        if e.kept_for.is_empty() {
+            freed.push(id.clone());
+        }
+    }
+    freed.sort();
+    (freed, changed)
 }
 
 /// "Artists - Title", safe as a Windows file name.
@@ -1126,22 +1564,37 @@ fn file_stem(t: &Track) -> String {
 /// The name an album's or playlist's folder takes: "Artist - Album" for an album with an
 /// artist on all its songs (the first song's first such), else its title.
 pub fn list_name(title: &str, album: bool, tracks: &[Track]) -> String {
-    let on_all = |a: &str| tracks.iter().all(|t| t.artists.iter().any(|b| b.name.trim() == a));
-    let artist = tracks.first().and_then(|t| t.artists.iter().map(|a| a.name.trim()).find(|a| !a.is_empty() && on_all(a)));
-    match artist {
+    match list_artist(tracks) {
         Some(a) if album => format!("{a} - {title}"),
         _ => title.to_owned(),
     }
 }
 
-/// The folder for `list`'s songs, right under `root`: the one its songs were saved in
-/// before (renamed since, it keeps it), else one by its name that's free, "Name (2)" and
-/// on when it's taken (on disk, or by another list's songs).
+/// The artist on all of `tracks` (the first song's first such), if there's one.
+fn list_artist(tracks: &[Track]) -> Option<&str> {
+    let on_all = |a: &str| tracks.iter().all(|t| t.artists.iter().any(|b| b.name.trim() == a));
+    tracks.first().and_then(|t| t.artists.iter().map(|a| a.name.trim()).find(|a| !a.is_empty() && on_all(a)))
+}
+
+/// Whether `dir` is where a list's folder goes: right under `root`, or under an artist's
+/// folder there.
+fn is_list_dir(dir: &Path, root: &Path) -> bool {
+    let under = |d: &Path| d.parent().is_some_and(|r| same_dir(r, root));
+    under(dir) || dir.parent().is_some_and(under)
+}
+
+/// The folder for `list`'s songs, under `root` (in its artist's folder there, given one):
+/// the one its songs were saved in before (renamed since, or the setting changed, it keeps
+/// it), else one by its name that's free, "Name (2)" and on when it's taken (on disk, or
+/// by another list's songs).
 fn list_dir(dirs: &HashSet<(PathBuf, Option<String>)>, root: &Path, list: &ListFolder) -> PathBuf {
-    let before = dirs.iter().filter(|(d, l)| l.as_deref() == Some(list.id.as_str()) && d.parent().is_some_and(|r| same_dir(r, root))).map(|(d, _)| d).min();
+    let before = dirs.iter().filter(|(d, l)| l.as_deref() == Some(list.id.as_str()) && is_list_dir(d, root)).map(|(d, _)| d).min();
     if let Some(dir) = before {
         return dir.to_path_buf();
     }
+    // Shorter still: it's one more name in every path below.
+    let artist = list.artist.as_deref().map(|a| safe_name(a, 40)).filter(|a| !a.is_empty());
+    let root = &artist.map_or_else(|| root.to_path_buf(), |a| root.join(a));
     // Short, so its songs' paths stay within Windows' 260 characters most programs need.
     let name = Some(safe_name(&list.name, 60)).filter(|n| !n.is_empty()).unwrap_or_else(|| safe_name(&list.id, 60));
     // An empty folder isn't (one left by a save that failed).
@@ -1176,7 +1629,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// `name` safe as a Windows file or folder name, of at most `max` characters (and 200
 /// bytes, for Linux's 255 with room for " (2).webm.part"): none that Windows refuses, no dot or space at the end, and not a name it keeps for devices
 /// (`CON`, `NUL`, `COM1`, …). Empty when nothing's left.
-fn safe_name(name: &str, max: usize) -> String {
+pub(crate) fn safe_name(name: &str, max: usize) -> String {
     let clean: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     let mut bytes = 0;
     let clean: String = clean.trim().chars().take(max).take_while(|c| {
@@ -1268,6 +1721,42 @@ fn tag_opus(path: &Path, t: &Track, cover: Option<Vec<u8>>) -> anyhow::Result<()
     Ok(())
 }
 
+/// `tag`, for an .mp3 file: ID3v2.3 frames, the artists in one, and the cover as a picture.
+fn tag_mp3(path: &Path, t: &Track, cover: Option<Vec<u8>>) -> anyhow::Result<()> {
+    use lofty::id3::v2::{Frame, TextInformationFrame};
+    use lofty::prelude::*;
+    let mut tag = mp3_tags(path)?;
+    let mut text = |id: &'static str, value: String| {
+        tag.insert(Frame::Text(TextInformationFrame::new(id3_id(id), lofty::TextEncoding::UTF16, value)));
+    };
+    text(ID3_TITLE, t.title.clone());
+    if !t.artists.is_empty() {
+        text(ID3_ARTIST, t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(ID3_ARTISTS_SEP));
+    }
+    if let Some(a) = t.artists.first() {
+        text(ID3_ALBUM_ARTIST, a.name.clone());
+    }
+    if let Some(album) = &t.album {
+        text(ID3_ALBUM, album.name.clone());
+    }
+    if let Some(n) = t.track_nr {
+        text(ID3_TRACK, n.to_string());
+    }
+    if t.explicit {
+        tag.insert_user_text(ADVISORY.to_owned(), "1".to_owned());
+    }
+    let mime = cover.as_ref().and_then(|c| match c.get(..4) {
+        Some([0xff, 0xd8, ..]) => Some(lofty::picture::MimeType::Jpeg),
+        Some([0x89, b'P', b'N', b'G']) => Some(lofty::picture::MimeType::Png),
+        _ => None,
+    });
+    if let (Some(c), Some(mime)) = (cover, mime) {
+        tag.insert_picture(lofty::picture::Picture::unchecked(c).pic_type(lofty::picture::PictureType::CoverFront).mime_type(mime).build());
+    }
+    tag.save_to_path(path, id3_options())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,10 +1804,47 @@ mod tests {
         assert_eq!(list_name("Hits", true, &[by("Queen"), guest]), "Queen - Hits");
         assert_eq!(list_name("Mix", false, &[by("Queen")]), "Mix");
         assert_eq!(list_name("Empty", true, &[]), "Empty");
+
+        // With the artist's folder above it, an album's is its title alone.
+        let of = |title: &str, album: bool, tracks: &[Track], by_artist: bool| {
+            let l = ListFolder::of("id", title, album, tracks, by_artist);
+            (l.artist, l.name)
+        };
+        assert_eq!(of("Hits", true, &[by("Queen"), by("Queen")], true), (Some("Queen".into()), "Hits".into()));
+        assert_eq!(of("Hits", true, &[by("Queen")], false), (None, "Queen - Hits".into()));
+        // No one artist on all of it, or a playlist: as without.
+        assert_eq!(of("Now 100", true, &[by("A"), by("B")], true), (None, "Now 100".into()));
+        assert_eq!(of("Mix", false, &[by("Queen")], true), (None, "Mix".into()));
+    }
+
+    #[test]
+    fn an_album_goes_in_its_artists_folder() {
+        let root = std::env::temp_dir().join(format!("ytm-rs-artist-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let album = |id: &str, name: &str, artist: Option<&str>| ListFolder { id: id.into(), name: name.into(), artist: artist.map(str::to_owned) };
+        let mut index = HashMap::new();
+
+        let hits = root.join("Queen").join("Hits");
+        assert_eq!(list_dir(&folders(&index), &root, &album("A1", "Hits", Some("Queen"))), hits);
+        // Its songs went there: so do the next, with the setting off since too.
+        index.insert("s1".into(), entry(hits.join("s1.m4a"), Some("A1")));
+        assert_eq!(list_dir(&folders(&index), &root, &album("A1", "Queen - Hits", None)), hits);
+        // Another of the artist's albums, and one of the same name.
+        assert_eq!(list_dir(&folders(&index), &root, &album("A2", "Jazz", Some("Queen"))), root.join("Queen").join("Jazz"));
+        assert_eq!(list_dir(&folders(&index), &root, &album("A3", "Hits", Some("Queen"))), root.join("Queen").join("Hits (2)"));
+        // Another artist's album of that name is free to take it.
+        assert_eq!(list_dir(&folders(&index), &root, &album("A4", "Hits", Some("ABBA"))), root.join("ABBA").join("Hits"));
+        // An album saved before the setting was on stays where it is.
+        index.insert("s2".into(), entry(root.join("Queen - Jazz").join("s2.m4a"), Some("A2")));
+        assert_eq!(list_dir(&folders(&index), &root, &album("A2", "Jazz", Some("Queen"))), root.join("Queen - Jazz"));
+        // An artist's name that leaves nothing: no folder for it.
+        assert_eq!(list_dir(&folders(&index), &root, &album("A5", "Dots", Some(" . "))), root.join("Dots"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn entry(path: PathBuf, list: Option<&str>) -> Entry {
-        Entry { path, duration_ms: 0, loudness_db: None, stands_for: None, videos: Vec::new(), song: None, track: None, list: list.map(str::to_owned) }
+        Entry { path, duration_ms: 0, loudness_db: None, stands_for: None, videos: Vec::new(), song: None, track: None, list: list.map(str::to_owned), kept_for: Vec::new() }
     }
 
     #[test]
@@ -1326,7 +1852,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ytm-rs-list-dir-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let list = |id: &str, name: &str| ListFolder { id: id.into(), name: name.into() };
+        let list = |id: &str, name: &str| ListFolder { id: id.into(), name: name.into(), artist: None };
         let mut index = HashMap::new();
 
         // A new list: its name.
@@ -1347,7 +1873,7 @@ mod tests {
         std::fs::create_dir_all(root.join("Left")).unwrap();
         assert_eq!(list_dir(&folders(&index), &root, &list("PL5", "Left")), root.join("Left"));
         // A list's folder under a downloads folder that's no longer the one: a new one here.
-        index.insert("s2".into(), entry(root.join("old").join("Jazz").join("s2.m4a"), Some("PL4")));
+        index.insert("s2".into(), entry(root.with_extension("old").join("Jazz").join("s2.m4a"), Some("PL4")));
         assert_eq!(list_dir(&folders(&index), &root, &list("PL4", "Jazz")), root.join("Jazz"));
         // A folder by the same name but for case is the same one on Windows.
         #[cfg(windows)]
@@ -1373,6 +1899,42 @@ mod tests {
         let files = vec![mix.join("x.m4a"), mix.join("x.m4a"), mix.join("x.m4a"), loose("b.m4a"), loose("a.m4a")];
         assert_eq!(to_show(Vec::new(), files, &root), Some(Shown::File(loose("b.m4a"))));
         assert_eq!(to_show(Vec::new(), Vec::new(), &root), None);
+    }
+
+    #[test]
+    fn a_kept_song_goes_only_when_none_of_its_kept_playlists_lists_it() {
+        let kept_for = |lists: &[&str]| Entry { kept_for: lists.iter().map(|l| (*l).to_owned()).collect(), ..entry(PathBuf::from("x.m4a"), None) };
+        let mut index = HashMap::from([
+            ("shared".to_owned(), kept_for(&["A", "B"])),
+            ("only_a".to_owned(), kept_for(&["A"])),
+            ("hand".to_owned(), kept_for(&[])),
+            ("song".to_owned(), Entry { stands_for: Some("video".into()), ..kept_for(&["A"]) }),
+            ("unkept".to_owned(), kept_for(&["C"])),
+            ("joined".to_owned(), kept_for(&["A"])),
+        ]);
+        let lists_of = |index: &HashMap<String, Entry>, id: &str| index[id].kept_for.clone();
+        let kept = ["A".to_owned(), "B".to_owned()];
+        let set = |ids: &[&'static str]| ids.iter().copied().collect::<HashSet<&str>>();
+
+        // A lets go of all but the music video whose song version this is; B, loaded too,
+        // lists two of them.
+        let (freed, changed) = relist_index(&mut index, &kept, Some(&[("A", set(&["video"])), ("B", set(&["shared", "joined"]))]));
+        assert!(changed);
+        assert_eq!(freed, ["only_a"]);
+        assert_eq!(lists_of(&index, "shared"), ["B"], "B still lists it");
+        assert_eq!(lists_of(&index, "joined"), ["B"], "B lists it too, so it's B's now");
+        assert_eq!(lists_of(&index, "song"), ["A"], "A lists its music video");
+        // Downloaded by hand: never a kept playlist's to let go.
+        assert!(lists_of(&index, "hand").is_empty());
+        // C isn't kept any more: what it downloaded is the listener's now, not freed.
+        assert!(lists_of(&index, "unkept").is_empty());
+
+        // Not all of them there: nothing's let go, as a song may have moved to the one missing.
+        let (freed, changed) = relist_index(&mut index, &kept, None);
+        assert!(freed.is_empty() && !changed);
+        // Then neither lists anything: each lets go of its own.
+        let (freed, _) = relist_index(&mut index, &kept, Some(&[("A", set(&[])), ("B", set(&[]))]));
+        assert_eq!(freed, ["joined", "shared", "song"], "only_a was let go before: it's the listener's or gone by now");
     }
 
     #[test]
@@ -1435,7 +1997,7 @@ mod tests {
         // Lists' songs go in their own folders, two lists of one name in one each; the
         // loose songs stay where they are.
         let music = dir.join("music");
-        let mix = |id: &str| ListFolder { id: id.into(), name: "Mix".into() };
+        let mix = |id: &str| ListFolder { id: id.into(), name: "Mix".into(), artist: None };
         let c = save(&song("c", "C"), b"not mp4", 0, None, None, None, Some(&mix("PL1"))).unwrap();
         let d = save(&song("d", "D"), b"not mp4", 0, None, None, None, Some(&mix("PL2"))).unwrap();
         let e = save(&song("e", "E"), b"not mp4", 0, None, None, None, Some(&mix("PL1"))).unwrap();
@@ -1471,6 +2033,80 @@ mod tests {
         assert_eq!(o, music.join("O.opus"));
         assert_eq!((read_tags(&o).unwrap().title.as_deref(), cover("o").as_deref()), (Some("O"), Some(&png[..])));
         assert_eq!(open("o").map(|s| crate::stream::decoder(s, true).unwrap().count()), Some(48_480 * 2));
+
+        // MP3: converted from that Opus, and saved as an .mp3 with an ID3v2.3 tag in front
+        // of the audio as it was encoded.
+        let started = std::time::Instant::now();
+        let mp3 = crate::mp3::encode_mp3(OPUS_WEBM.to_vec()).unwrap();
+        eprintln!("1.01 s of Opus converted to {} bytes of MP3 in {:?}", mp3.len(), started.elapsed());
+        // MPEG-1 Layer III, 256 kbps, 48 kHz; its first frame the Info tag (side info of
+        // stereo: 32 bytes), with the delay and padding a player trims.
+        assert_eq!((mp3[0], mp3[1] & 0xfe, mp3[2] >> 4, (mp3[2] >> 2) & 3), (0xff, 0xfa, 0b1101, 0b01));
+        assert_eq!(&mp3[36..40], b"Info");
+        let link = |name: &str| Link { name: name.into(), id: None };
+        let t = Track { id: "m".into(), title: "M".into(), artists: vec![link("A"), link("B")], album: Some(link("Album")), track_nr: Some(2), explicit: true, ..Default::default() };
+        let m = save(&t, &mp3, 1_010, None, Some(png.clone()), None, None).unwrap();
+        assert_eq!(m, music.join("A, B - M.mp3"));
+        let audio_of = |file: &Path| {
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(&bytes[..4], b"ID3\x03", "ID3v2.3");
+            let size = bytes[6..10].iter().fold(0, |n, b| n << 7 | usize::from(*b));
+            bytes[10 + size..].to_vec()
+        };
+        assert!(audio_of(&m) == mp3, "the audio is as encoded");
+        let tags = FileTags {
+            title: Some("M".into()),
+            artists: vec!["A".into(), "B".into()],
+            album: Some("Album".into()),
+            track_nr: Some(2),
+            explicit: true,
+            cover: Some(png.clone()),
+            lyrics: None,
+        };
+        assert_eq!(read_tags(&m).unwrap(), tags);
+        assert_eq!(mp3_tags(&m).unwrap().get_text(&id3_id(ID3_ALBUM_ARTIST)), Some("A"));
+        assert_eq!(cover("m").as_deref(), Some(&png[..]));
+        // Song info calls it what it is: an MP3, downloaded.
+        let info = open("m").unwrap().info().cloned().unwrap();
+        assert_eq!((info.codec, info.origin_label().as_str()), (crate::quality::Codec::Mp3, "Downloaded (.mp3)"));
+        assert!(info.kbps.is_some());
+        // It plays, as long as the Opus did: the Info tag's trim leaves no gap either end.
+        {
+            use rodio::Source;
+            let mut d = crate::stream::decoder(open("m").unwrap(), true).unwrap();
+            assert_eq!((d.channels().get(), d.sample_rate().get()), (2, 48_000));
+            let length = d.total_duration().unwrap();
+            assert!(length.abs_diff(std::time::Duration::from_millis(1_010)) < std::time::Duration::from_millis(5), "{length:?}");
+            let samples: Vec<f32> = d.by_ref().collect();
+            assert_eq!(samples.len(), 48_480 * 2);
+            assert!(samples.iter().any(|s| s.abs() > 0.01), "not silence");
+            // And seeks exactly.
+            d.try_seek(std::time::Duration::from_millis(500)).unwrap();
+            assert_eq!(d.count(), (48_480 - 24_000) * 2);
+        }
+
+        // Its lyrics go in its USLT frame, LRC as the setting says, and plain once it says so.
+        {
+            use crate::lyrics::{Line, Lyrics, Sync};
+            let line = Line { start: 500, dur: 1000, text: "la".into(), ..Default::default() };
+            let set = LyricsSet { sources: vec![Lyrics { lines: vec![line], sync: Sync::Line, provider: Provider::LrclibSynced, language: None, songwriters: vec![], unison: None }], ..Default::default() };
+            save_lyrics("m", &set);
+            assert_eq!(read_tags(&m).unwrap(), FileTags { lyrics: Some("[00:00.50]la\n[00:01.50]".into()), ..tags });
+            let lyrics_become = |want: &str| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while read_tags(&m).ok().and_then(|t| t.lyrics).as_deref() != Some(want) {
+                    assert!(std::time::Instant::now() < until, "lyrics tag never became {want:?}");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            };
+            set_file_lyrics(FileLyrics::Plain);
+            lyrics_become("la");
+            set_file_lyrics(FileLyrics::Synced);
+            lyrics_become("[00:00.50]la\n[00:01.50]");
+            assert_eq!(mp3_tags(&m).unwrap().unsync_text().count(), 1);
+            assert!(audio_of(&m) == mp3, "retagged, the audio stays as it was");
+            assert_eq!(read_tags(&m).unwrap().title.as_deref(), Some("M"));
+        }
 
         // Kept playlists and playback agree about a video whose song alone was saved.
         let vc = video("vc");
@@ -1520,6 +2156,54 @@ mod tests {
         assert_eq!(delete("moved").unwrap(), Some(a.path.clone()));
         assert!(a.path.exists() && path("a").is_some() && path("moved").is_none());
 
+        // Kept downloaded: a song goes when its kept playlists let it go, from a list's own
+        // folder or the downloads folder itself; one downloaded by hand never does.
+        let kept = |lists: &[&str]| lists.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let ids = |ids: &[&str]| ids.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let k1 = save(&song("k1", "K1"), b"not mp4", 0, None, None, None, Some(&mix("PLk"))).unwrap();
+        let k2 = save(&song("k2", "K2"), b"not mp4", 0, None, None, None, None).unwrap();
+        let both = save(&song("both", "Both"), b"not mp4", 0, None, None, None, None).unwrap();
+        let hand = save(&song("hand", "Hand"), b"not mp4", 0, None, None, None, None).unwrap();
+        assert_eq!(k1.parent(), Some(&*music.join("Mix (3)")));
+        let tag_all = || {
+            tag_kept("k1", &k1, &kept(&["PLk"]));
+            tag_kept("k2", &k2, &kept(&["PLk"]));
+            tag_kept("both", &both, &kept(&["PLk", "PLj"]));
+        };
+        // The setting off: nothing's tagged, so nothing's ever deleted.
+        set_cleanup(false);
+        tag_all();
+        assert!(STATE.read().unwrap().index.values().all(|e| e.kept_for.is_empty()));
+        set_cleanup(true);
+        tag_all();
+        // Only while the entry is still that file.
+        tag_kept("hand", &k1, &kept(&["PLk"]));
+        // Saved again, it's still on disk for the same playlists.
+        save(&song("k2", "K2"), b"not mp4", 0, None, None, None, None).unwrap();
+        let written: HashMap<String, Entry> = serde_json::from_slice(&std::fs::read(dir.join("downloads.json")).unwrap()).unwrap();
+        assert_eq!((written["k2"].kept_for.clone(), written["hand"].kept_for.clone()), (kept(&["PLk"]), Vec::new()));
+        // PLj not loaded: nothing goes, though PLk lets go of k1 and k2.
+        let both_kept = kept(&["PLk", "PLj"]);
+        assert!(relist(&both_kept, &[("PLk".into(), ids(&["hand"]))]).is_empty());
+        assert!(k1.exists() && k2.exists());
+        // Turned off: every song is the listener's from then on, and nothing's deleted.
+        set_cleanup(false);
+        assert!(relist(&both_kept, &[("PLk".into(), ids(&["hand"])), ("PLj".into(), Vec::new())]).is_empty());
+        assert!(STATE.read().unwrap().index.values().all(|e| e.kept_for.is_empty()));
+        set_cleanup(true);
+        tag_all();
+        // On, both loaded: what PLk lets go of goes, unless PLj still lists it; by hand stays.
+        let mut gone = relist(&both_kept, &[("PLk".into(), ids(&["hand"])), ("PLj".into(), ids(&["both"]))]);
+        gone.sort();
+        assert_eq!(gone, [("k1".to_owned(), k1.clone()), ("k2".to_owned(), k2.clone())]);
+        assert!(!k1.exists() && !k2.exists() && path("k1").is_none());
+        assert!(both.exists() && hand.exists());
+        // Downloaded by hand meanwhile: it's the listener's, and stays.
+        clear_kept(&ids(&["both"]));
+        assert!(relist(&both_kept, &[("PLk".into(), Vec::new()), ("PLj".into(), Vec::new())]).is_empty());
+        assert!(both.exists());
+        set_cleanup(false);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1559,10 +2243,10 @@ mod tests {
         assert_eq!(opus_tags(&file).unwrap().get(ALBUM_ARTIST), Some("A"));
         assert_eq!(ogg_audio(&file), audio);
 
-        write_lyrics(&file, Some("[00:00.50]la")).unwrap();
+        write_lyrics(&file, Container::Opus, Some("[00:00.50]la")).unwrap();
         assert_eq!(read_tags(&file).unwrap(), FileTags { lyrics: Some("[00:00.50]la".into()), ..tags });
         assert_eq!(ogg_audio(&file), audio);
-        write_lyrics(&file, None).unwrap();
+        write_lyrics(&file, Container::Opus, None).unwrap();
         assert_eq!(read_tags(&file).unwrap().lyrics, None);
         assert_eq!(ogg_audio(&file), audio);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no part left");
@@ -1602,7 +2286,7 @@ mod tests {
     fn the_file_gets_the_chosen_sources_lyrics_as_set() {
         use crate::lyrics::{Line, Lyrics, Sync};
         let lyrics = |provider, text: &str| Lyrics { lines: vec![Line { start: 2000, dur: 1000, text: text.into(), ..Default::default() }], sync: Sync::Line, provider, language: None, songwriters: vec![], unison: None };
-        let set = LyricsSet { sources: vec![lyrics(Provider::BLyricsRich, "first"), lyrics(Provider::LrclibSynced, "picked")] };
+        let set = LyricsSet { sources: vec![lyrics(Provider::BLyricsRich, "first"), lyrics(Provider::LrclibSynced, "picked")], ..Default::default() };
         let order: Vec<(Provider, bool)> = Provider::ALL.iter().map(|p| (*p, true)).collect();
         let pins = HashMap::from([("v".to_owned(), Provider::LrclibSynced)]);
         let chosen = crate::lyrics::choose(&order, &pins, "v", &set);
@@ -1618,5 +2302,130 @@ mod tests {
         assert_eq!(tag_text(&set, None, FileLyrics::Synced, 0), None);
         assert_eq!(FileLyrics::from_key(""), FileLyrics::Synced);
         assert!(FileLyrics::ALL.iter().all(|m| FileLyrics::from_key(m.key()) == *m));
+    }
+
+    #[test]
+    fn lyrics_saved_with_a_later_date_than_now_are_of_unknown_age() {
+        let file = std::env::temp_dir().join(format!("ytm-rs-lyrics-age-test-{}.json", std::process::id()));
+        std::fs::write(&file, b"{}").unwrap();
+        let set_mtime = |t| std::fs::File::options().write(true).open(&file).unwrap().set_modified(t).unwrap();
+        let day = std::time::Duration::from_secs(24 * 3600);
+        set_mtime(std::time::SystemTime::now() - day);
+        assert!(file_age(&file).is_some_and(|a| a >= day && a < 2 * day));
+        // The clock was put back: not "brand new" for weeks, but unknown, so looked up again.
+        set_mtime(std::time::SystemTime::now() + day);
+        assert_eq!(file_age(&file), None);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_new_source_order_retags_the_file_without_a_lookup_and_only_then() {
+        use crate::lyrics::{Line, Lyrics, Sync};
+        let dir = std::env::temp_dir().join(format!("ytm-rs-lyrics-tag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not an .m4a, .opus or .mp3: the tag itself is left alone, what's noted is what's checked.
+        let (audio, file) = (dir.join("song.webm"), dir.join("v.json"));
+        let lyrics = |provider| Lyrics { lines: vec![Line { start: 0, dur: 1000, text: "la".into(), ..Default::default() }], sync: Sync::Line, provider, language: None, songwriters: vec![], unison: None };
+        let set = LyricsSet { sources: vec![lyrics(Provider::BLyricsRich), lyrics(Provider::LrclibSynced)], ..Default::default() };
+        let first = |order: [Provider; 2]| move |_: &str, set: &LyricsSet| crate::lyrics::choose(&order.map(|p| (p, true)), &HashMap::new(), "v", set);
+        // Saved before the tagged source was noted, a month ago.
+        std::fs::write(&file, serde_json::to_vec(&set).unwrap()).unwrap();
+        let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(month_ago).unwrap();
+        let noted = || read_saved(&file).unwrap().tagged;
+        let rich = first([Provider::BLyricsRich, Provider::LrclibSynced]);
+        // Once, to bring the file's tag in line; noted, and the lyrics keep their age.
+        assert!(sync_tag(&audio, &file, "v", rich, false));
+        assert_eq!(noted().as_deref(), Some(Provider::BLyricsRich.key()));
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), month_ago);
+        // Played again, the order as it was: nothing to do.
+        assert!(!sync_tag(&audio, &file, "v", rich, false));
+        // LRCLib moved up: retagged from it.
+        let lrclib = first([Provider::LrclibSynced, Provider::BLyricsRich]);
+        assert!(sync_tag(&audio, &file, "v", lrclib, false));
+        assert_eq!(noted().as_deref(), Some(Provider::LrclibSynced.key()));
+        assert!(!sync_tag(&audio, &file, "v", lrclib, false));
+        // A pick or new timing always retags.
+        assert!(sync_tag(&audio, &file, "v", lrclib, true));
+        assert_eq!(read_saved(&file).unwrap().set.sources.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tag_that_couldnt_be_written_isnt_noted() {
+        use crate::lyrics::{Line, Lyrics, Sync};
+        let dir = std::env::temp_dir().join(format!("ytm-rs-lyrics-tag-fail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // An .m4a that isn't one: its tag can't be read or written.
+        let (audio, file) = (dir.join("song.m4a"), dir.join("v.json"));
+        std::fs::write(&audio, b"not an mp4").unwrap();
+        let lyrics = Lyrics { lines: vec![Line { start: 0, dur: 1000, text: "la".into(), ..Default::default() }], sync: Sync::Line, provider: Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
+        let set = LyricsSet { sources: vec![lyrics], ..Default::default() };
+        std::fs::write(&file, serde_json::to_vec(&set).unwrap()).unwrap();
+        let lrclib = |_: &str, _: &LyricsSet| Some(Provider::LrclibSynced);
+        assert!(!sync_tag(&audio, &file, "v", lrclib, false));
+        assert!(!sync_tag(&audio, &file, "v", lrclib, true));
+        // Still not noted: the next play tries again.
+        assert_eq!(read_saved(&file).unwrap().tagged, None);
+        assert_eq!(std::fs::read(&audio).unwrap(), b"not an mp4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reset_with_no_automatic_lyrics_clears_the_saved_ones_and_only_the_lyrics_tag() {
+        use crate::lyrics::{Line, Lyrics, Sync};
+        let dir = std::env::temp_dir().join(format!("ytm-rs-lyrics-reset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (audio, file) = (dir.join("song.opus"), dir.join("lyrics").join("o.json"));
+        std::fs::write(&audio, crate::opus::webm_to_ogg(OPUS_WEBM).unwrap()).unwrap();
+        let t = Track { id: "o".into(), title: "Song".into(), ..Default::default() };
+        tag_opus(&audio, &t, None).unwrap();
+        let line = |text: &str| Line { start: 0, dur: 1000, text: text.into(), ..Default::default() };
+        let custom = LyricsSet { sources: vec![Lyrics { lines: vec![line("mine")], sync: Sync::None, provider: Provider::LocalPlain, language: None, songwriters: vec![], unison: None }], ..Default::default() };
+        let local = |_: &str, _: &LyricsSet| Some(Provider::LocalPlain);
+
+        // Custom lyrics set before the download: written to it, file and tag.
+        keep_custom_files(&audio, &file, "o", local, || Some(custom.clone()));
+        assert_eq!(read_saved(&file).unwrap().set.sources[0].lines[0].text, "mine");
+        let tagged = read_tags(&audio).unwrap().lyrics;
+        assert!(tagged.as_deref().is_some_and(|l| l.contains("mine")), "{tagged:?}");
+
+        // A look that failed part way and found nothing leaves them, file and tag.
+        let failed = LyricsSet { incomplete: true, ..Default::default() };
+        reset_files(&audio, &file, "o", &failed, local, || true).unwrap();
+        assert_eq!(read_saved(&file).unwrap().set.sources[0].lines[0].text, "mine");
+        assert!(read_tags(&audio).unwrap().lyrics.is_some_and(|l| l.contains("mine")));
+
+        // A reset that a newer save came before leaves them.
+        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || false).unwrap();
+        assert!(file.is_file());
+
+        // Reset with nobody having lyrics: the saved ones go, the tag goes, the title stays.
+        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || true).unwrap();
+        assert!(!file.exists());
+        let tags = read_tags(&audio).unwrap();
+        assert_eq!((tags.lyrics, tags.title.as_deref()), (None, Some("Song")));
+        // Again, with nothing left to remove: fine.
+        reset_files(&audio, &file, "o", &LyricsSet::default(), local, || true).unwrap();
+
+        // Custom lyrics cleared meanwhile aren't put back.
+        keep_custom_files(&audio, &file, "o", local, || None);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_lyrics_that_cant_be_removed_fail_the_reset() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-lyrics-reset-error-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder where the lyrics file should be: removing it as a file fails.
+        let (audio, file) = (dir.join("song.mp3"), dir.join("lyrics").join("o.json"));
+        std::fs::create_dir_all(file.join("inside")).unwrap();
+        let none = |_: &str, _: &LyricsSet| None;
+        assert!(reset_files(&audio, &file, "o", &LyricsSet::default(), none, || true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
