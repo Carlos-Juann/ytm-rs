@@ -25,7 +25,6 @@ window-tray-show = แสดง YT Music
 window-quit = ลาออก
 window-update-available = มีการอัปเดตแล้ว
 window-release-available = ytm-rs { $version } หมดแล้ว
-window-update-to = รีสตาร์ทเพื่ออัปเดตเป็น ytm-rs { $version }
 window-release-notes-github = บันทึกประจำรุ่นฉบับเต็มของ GitHub
 window-current-version = เวอร์ชันที่คุณใช้งานอยู่
 window-loading-notes = กำลังโหลดบันทึกประจำรุ่น...

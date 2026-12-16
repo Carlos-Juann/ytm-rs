@@ -25,7 +25,6 @@ window-tray-show = YT Music’i göster
 window-quit = Çık
 window-update-available = Güncelleme mevcut
 window-release-available = ytm-rs { $version } çıktı
-window-update-to = ytm-rs { $version }'ye güncellemek için yeniden başlatın
 window-release-notes-github = GitHub ile ilgili tam sürüm notları
 window-current-version = Çalıştırdığınız sürüm.
 window-loading-notes = Sürüm notları yükleniyor…

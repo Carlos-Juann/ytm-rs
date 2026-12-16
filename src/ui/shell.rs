@@ -778,11 +778,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     ui.add_space(14.0 - 4.0 * t);
 
     let transferring = super::transfer::sidebar_visible(app, ui.input(|i| i.time));
-    // A downloaded update (Restart), or for a packaged copy a new one that's out (its notes).
-    let (ready, available) = match app.updater.as_ref().map(|u| u.state()) {
-        Some(crate::update::State::Ready { version, .. }) => (Some(version), false),
-        Some(crate::update::State::Available { version, .. }) => (Some(version), true),
-        _ => (None, false),
+    // A downloaded update, or for a packaged copy a new one that's out: only shown as a notice.
+    let ready = match app.updater.as_ref().map(|u| u.state()) {
+        Some(crate::update::State::Ready { version, .. } | crate::update::State::Available { version, .. }) => Some(version),
+        _ => None,
     };
     // Settings' row, however tall the theme makes it, the transfer card and the update's:
     // the list ends above them rather than run under them.
@@ -976,7 +975,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.painter().rect_filled(line, 0.0, theme::glass(0.08));
         ui.add_space(8.0);
     }
-    let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         nav(ui, icon::SETTINGS, crate::tr!("settings-title"), Page::Settings, app.settings_open, &mut go_to);
         if transferring {
@@ -984,29 +982,21 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         }
         if let Some(v) = &ready {
             ui.add_space(6.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-            let title = if available { crate::tr!("window-update-available") } else { crate::tr!("settings-restart-to-update") };
-            let mut resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
+            // Only a notice that an update is out: it doesn't respond to clicks.
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+            let title = crate::tr!("window-update-available");
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
             if collapsed {
-                resp = resp.on_hover_text(if available { crate::tr!("window-release-available", version = v.as_str()) } else { crate::tr!("window-update-to", version = v.as_str()) });
+                resp.on_hover_text(crate::tr!("window-release-available", version = v.as_str()));
             }
-            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            ui.painter().rect_filled(rect, theme::corner(12.0), theme::with_alpha(look.accent, 0.22 + 0.12 * h));
+            ui.painter().rect_filled(rect, theme::corner(12.0), theme::with_alpha(look.accent, 0.22));
             icon_at(ui, pos2(rect.left() + icon_x, rect.center().y), icon::SPARKLES, 18.0, theme::text());
             if a > 0.0 {
                 ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
                 ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("ytm-rs {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
             }
-            if resp.clicked() && available {
-                app.notes_dialog = Some(super::notes::NotesDialog { version: v.clone(), ready: true });
-            } else {
-                restart = resp.clicked();
-            }
         }
     });
-    if restart {
-        app.restart_to_update(ui.ctx());
-    }
     if let Some(page) = go_to {
         app.actions.push(Action::Go(page));
     }

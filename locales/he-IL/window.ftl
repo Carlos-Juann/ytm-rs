@@ -29,7 +29,6 @@ window-tray-show = הצגת YT Music
 window-quit = יציאה
 window-update-available = יש עדכון זמין
 window-release-available = ytm-rs { $version } יצאה
-window-update-to = הפעלה מחדש לעדכון ל-ytm-rs { $version }
 window-release-notes-github = הערות גרסה מלאות ב-GitHub
 window-current-version = הגרסה שבה אתם משתמשים כעת.
 window-loading-notes = טוען הערות גרסה…

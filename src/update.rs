@@ -160,6 +160,9 @@ pub fn installed() -> bool {
     exe.parent().is_some_and(|d| d.join(marker).exists())
 }
 
+/// Only tell the user a new version is out; never download or install it.
+const NOTIFY_ONLY: bool = true;
+
 /// Whether this copy was installed from the .deb, which marks it with `deb.txt` beside
 /// the binary. Apt owns it, so it never replaces itself.
 pub fn deb() -> bool {
@@ -711,7 +714,9 @@ impl Updater {
         let version = tag.trim_start_matches('v').to_owned();
         // A Flatpak downloads nothing, so it doesn't wait for an asset (and there's none
         // for every architecture it may run on): the link is to the release's page.
-        if flatpak() {
+        // This personal version only says a new one is out: it never downloads or
+        // installs the original author's build over itself.
+        if NOTIFY_ONLY || flatpak() {
             log::info!("update: {version} is out");
             return Ok(State::Available { url: format!("{RELEASES}/tag/{tag}"), version });
         }

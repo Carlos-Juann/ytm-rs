@@ -25,7 +25,6 @@ window-tray-show = Hiện YT Music
 window-quit = Thoát
 window-update-available = Đã có bản cập nhật
 window-release-available = ytm-rs { $version } đã hết
-window-update-to = Khởi động lại để cập nhật lên ytm-rs { $version }
 window-release-notes-github = Ghi chú phát hành đầy đủ trên GitHub
 window-current-version = Phiên bản bạn đang chạy.
 window-loading-notes = Đang tải ghi chú phát hành…

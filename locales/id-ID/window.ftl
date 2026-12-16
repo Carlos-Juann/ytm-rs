@@ -25,7 +25,6 @@ window-tray-show = Tampilkan YT Music
 window-quit = Keluar
 window-update-available = Pembaruan tersedia
 window-release-available = ytm-rs { $version } telah dirilis
-window-update-to = Mulai ulang untuk memperbarui ke ytm-rs { $version }
 window-release-notes-github = Catatan rilis lengkap di GitHub
 window-current-version = Versi yang sedang Anda gunakan.
 window-loading-notes = Memuat catatan rilis…

@@ -25,7 +25,6 @@ window-tray-show = YT Music を表示
 window-quit = 終了
 window-update-available = アップデートがあります
 window-release-available = ytm-rs { $version } が公開されました
-window-update-to = 再起動して ytm-rs { $version } に更新
 window-release-notes-github = GitHub ですべてのリリースノートを表示
 window-current-version = 現在使用しているバージョンです。
 window-loading-notes = リリースノートを読み込み中…

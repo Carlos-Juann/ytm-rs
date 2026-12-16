@@ -31,7 +31,6 @@ window-startup-error-title = YT Music couldn't open
 window-startup-error-log = Details were written to { $path }.
 window-update-available = Update available
 window-release-available = ytm-rs { $version } is out
-window-update-to = Restart to update to ytm-rs { $version }
 window-release-notes-github = Full release notes on GitHub
 window-current-version = The version you're running.
 window-loading-notes = Loading release notes…

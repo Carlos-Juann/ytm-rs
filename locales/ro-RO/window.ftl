@@ -31,7 +31,6 @@ window-startup-error-title = YT Music nu a putut porni
 window-startup-error-log = Detaliile au fost salvate în { $path }.
 window-update-available = Actualizare disponibilă
 window-release-available = A apărut ytm-rs { $version }
-window-update-to = Repornește pentru a actualiza la ytm-rs { $version }
 window-release-notes-github = Vezi toate noutățile pe GitHub
 window-current-version = Versiunea pe care o folosești.
 window-loading-notes = Se încarcă noutățile…

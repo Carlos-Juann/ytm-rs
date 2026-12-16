@@ -25,7 +25,6 @@ window-tray-show = Показать YT Music
 window-quit = Выход
 window-update-available = Доступно обновление
 window-release-available = Вышла версия ytm-rs { $version }
-window-update-to = Перезапустите для обновления до ytm-rs { $version }
 window-release-notes-github = Полный список изменений на GitHub
 window-current-version = Текущая версия.
 window-loading-notes = Загрузка списка изменений…

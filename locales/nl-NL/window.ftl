@@ -25,7 +25,6 @@ window-tray-show = YT Music tonen
 window-quit = Afsluiten
 window-update-available = Update beschikbaar
 window-release-available = ytm-rs { $version } is uit
-window-update-to = Herstart om bij te werken naar ytm-rs { $version }
 window-release-notes-github = Volledige releaseopmerkingen op GitHub
 window-current-version = De versie die je gebruikt.
 window-loading-notes = Releaseopmerkingen laden…

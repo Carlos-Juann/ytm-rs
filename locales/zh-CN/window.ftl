@@ -25,7 +25,6 @@ window-tray-show = 显示 YT Music
 window-quit = 退出
 window-update-available = 可用更新
 window-release-available = ytm-rs { $version } 已出
-window-update-to = 重新启动以更新到 ytm-rs { $version }
 window-release-notes-github = GitHub 的完整发行说明
 window-current-version = 您正在运行的版本。
 window-loading-notes = 正在加载发行说明...

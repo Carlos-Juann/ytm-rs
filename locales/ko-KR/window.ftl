@@ -25,7 +25,6 @@ window-tray-show = YT Music 표시
 window-quit = 종료
 window-update-available = 업데이트 가능
 window-release-available = ytm-rs { $version }가 나왔습니다
-window-update-to = ytm-rs { $version }로 업데이트하려면 다시 시작하세요.
 window-release-notes-github = GitHub에 대한 전체 릴리스 노트
 window-current-version = 실행 중인 버전입니다.
 window-loading-notes = 릴리스 노트 로드 중…
